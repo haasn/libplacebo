@@ -54,7 +54,9 @@ void vk_buf_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_buf buf,
     uint32_t src_qf = buf_vk->exported ? VK_QUEUE_FAMILY_EXTERNAL_KHR : qf;
     uint32_t dst_qf = export ? VK_QUEUE_FAMILY_EXTERNAL_KHR : qf;
 
-    if (last.access || src_qf != dst_qf) {
+    bool write_after_read = (access & vk_access_write) && last.stage &&
+                            last.queue == cmd->queue;
+    if (last.access || src_qf != dst_qf || write_after_read) {
         vk_cmd_barrier(cmd, &(VkDependencyInfo) {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .bufferMemoryBarrierCount = 1,
