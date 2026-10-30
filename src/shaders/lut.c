@@ -360,10 +360,22 @@ ident_t sh_lut(pl_shader sh, const struct sh_lut_params *params)
     bool update = params->update || lut->signature != params->signature ||
                   vartype != lut->vartype || params->fmt != lut->fmt ||
                   params->width != lut->width || params->height != lut->height ||
-                  params->depth != lut->depth || params->comps != lut->comps;
+                  params->depth != lut->depth || params->comps != lut->comps ||
+                  method != lut->method;
 
     if (lut->error && !update)
         return NULL_IDENT; // suppress error spam until something changes
+
+    // Record the request before anything can fail, so that a failed request
+    // is only retried once its parameters change
+    lut->vartype = vartype;
+    lut->method = method;
+    lut->fmt = params->fmt;
+    lut->width = params->width;
+    lut->height = params->height;
+    lut->depth = params->depth;
+    lut->comps = params->comps;
+    lut->signature = params->signature;
 
     // Try picking the right number of dimensions for the texture LUT. This
     // allows e.g. falling back to 2D textures if 1D textures are unsupported.
@@ -464,7 +476,6 @@ next_dim: ; // `continue` out of the inner loop
 
     // Reinitialize the existing LUT if needed
     update |= type != lut->type;
-    update |= method != lut->method;
 
     if (update) {
         if (params->dynamic)
@@ -589,14 +600,6 @@ next_dim: ; // `continue` out of the inner loop
         }
 
         lut->type = type;
-        lut->method = method;
-        lut->vartype = vartype;
-        lut->fmt = params->fmt;
-        lut->width = params->width;
-        lut->height = params->height;
-        lut->depth = params->depth;
-        lut->comps = params->comps;
-        lut->signature = params->signature;
         pl_cache_set(params->cache, &obj);
     }
 
