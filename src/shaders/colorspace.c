@@ -1928,12 +1928,27 @@ static void fill_gamut_lut(void *data, const struct sh_lut_params *params)
     const int lut_size = params->width * params->height * params->depth;
     void *tmp = pl_alloc(NULL, lut_size * sizeof(float) * lut_params->lut_stride);
     pl_gamut_map_generate(tmp, lut_params);
+    pl_assert(lut_params->lut_stride == 3);
+    pl_assert(params->comps == 4);
+
+    if (params->fmt->type == PL_FMT_FLOAT) {
+        const float *in = tmp;
+        float *out = data;
+        for (int i = 0; i < lut_size; i++) {
+            out[0] = in[0];
+            out[1] = in[1] + 32768.0f / UINT16_MAX;
+            out[2] = in[2] + 32768.0f / UINT16_MAX;
+            out[3] = 0.0f;
+            in  += 3;
+            out += 4;
+        }
+        pl_free(tmp);
+        return;
+    }
 
     // Convert to 16-bit unsigned integer for GPU texture
     const float *in = tmp;
     uint16_t *out = data;
-    pl_assert(lut_params->lut_stride == 3);
-    pl_assert(params->comps == 4);
     for (int i = 0; i < lut_size; i++) {
         out[0] = PL_CLAMP(roundf(in[0] * UINT16_MAX), 0, UINT16_MAX);
         out[1] = PL_CLAMP(roundf(in[1] * UINT16_MAX + 32768), 0, UINT16_MAX);
@@ -2184,6 +2199,8 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
     }
 
     pl_fmt gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
+    if (!gamut_fmt)
+        gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_LINEAR);
     if (!gamut_fmt) {
         gamut.function = &pl_gamut_map_saturation;
         can_fast = true;
