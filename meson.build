@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '406': 'add pl_frame_interp_params.bicubic',
       '405': 'add pl_frame_interp_params.gather_mix_blend',
       '404': 'add pl_frame_interp_algo PL_FRAME_INTERP_GATHER',
       '403': 'remove PL_MOTION_QUALITY/OCCLUSION, merge pl_motion_get_quality/occlusion into pl_motion_get_flow',
