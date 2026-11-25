@@ -196,7 +196,7 @@ bool pl_shader_fg_h274(pl_shader sh, pl_shader_obj *grain_state,
     ident_t tex_scale = SH_FLOAT(pl_color_repr_normalize(params->repr));
 #pragma GLSL                                                                    \
     ivec2 pos = ivec2(gl_GlobalInvocationID);                                   \
-    color = vec4($tex_scale) * texelFetch($tex, pos, 0);
+    color = vec4($tex_scale) * ${texFetch: tex}(pos);
 
     const struct pl_h274_grain_data *data = &params->data.params.h274;
     ident_t scale_factor = sh_var(sh, (struct pl_shader_var) {
