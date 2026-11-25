@@ -87,6 +87,10 @@ struct sh_motion_obj {
     enum pl_motion_direction direction;
     enum pl_motion_feature features;
 
+    // Size of a pixel of the estimation in pixels of the frames, see
+    // `pl_motion_estimate_params.scale`
+    float mv_scale[2];
+
     // Whether `dir` was successfully computed for the previous frame pair
     bool valid;
 
@@ -554,12 +558,21 @@ static void invalidate_temporal(pl_gpu gpu, struct sh_motion_obj *obj,
     obj->valid = false;
 }
 
+// Size of a frame dimension at the resolution the motion is estimated at
+static int scaled_size(int size, const struct pl_motion_estimate_params *params)
+{
+    return PL_MAX(1, lrintf(size * params->scale));
+}
+
 int pl_motion_num_blocks(int w, int h,
                          const struct pl_motion_estimate_params *params)
 {
     const int bs = params->block_size_coarse;
     if (w <= 0 || h <= 0 || bs <= 0)
         return 0;
+
+    w = scaled_size(w, params);
+    h = scaled_size(h, params);
 
     // Must match the grid computed by `pl_motion_estimate`.
     return PL_DIV_UP(w, bs) * PL_DIV_UP(h, bs);
@@ -698,7 +711,8 @@ static bool params_eq(const struct pl_motion_estimate_params *a,
            a->block_size_fine == b->block_size_fine &&
            a->pyramid_levels == b->pyramid_levels &&
            a->search_radius_coarse == b->search_radius_coarse &&
-           a->search_radius_fine == b->search_radius_fine;
+           a->search_radius_fine == b->search_radius_fine &&
+           a->scale == b->scale;
 }
 
 static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
@@ -778,6 +792,11 @@ static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
         return false;
     }
 
+    if (!(params->scale > 0.0f && params->scale <= 1.0f)) {
+        PL_ERR(gpu, "pl_motion_estimate: scale must be in (0, 1]!");
+        return false;
+    }
+
     return true;
 }
 
@@ -793,7 +812,7 @@ static void fix_params(struct pl_motion_estimate_params *params)
     }
 }
 
-// Convert an input frame to luma.
+// Convert an input frame to luma, at the resolution of `out`.
 static bool convert_to_luma(pl_dispatch dispatch,
                             const struct pl_motion_estimate_frame *frame,
                             pl_tex out)
@@ -803,7 +822,12 @@ static bool convert_to_luma(pl_dispatch dispatch,
     pl_color_space_infer(&color);
 
     pl_shader sh = pl_dispatch_begin(dispatch);
-    if (!pl_shader_sample_direct(sh, pl_sample_src( .tex = frame->tex ))) {
+    if (!pl_shader_sample_direct(sh, pl_sample_src(
+            .tex   = frame->tex,
+            .new_w = out->params.w,
+            .new_h = out->params.h,
+        )))
+    {
         pl_dispatch_abort(dispatch, &sh);
         return false;
     }
@@ -2029,7 +2053,9 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
                 break;                                                          \
         }                                                                       \
         /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
-        float mv = float(i - ${const int: MOTION_GLOBAL_BINS / 2});             \
+        float mv = float(i - ${const int: MOTION_GLOBAL_BINS / 2})              \
+                 * vec2(${float: obj->mv_scale[0]},                             \
+                        ${float: obj->mv_scale[1]})[tid];                       \
         @if (d == FWD) {                                                        \
             global_mv_fwd[tid] = mv;                                            \
             if (tid == 0)                                                       \
@@ -2083,6 +2109,38 @@ static pl_tex field_create(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
     PL_ARRAY_APPEND(obj, obj->fields, tex);
     return tex;
+}
+
+// Converts the final flow field `s->input` to pixels of the frames, into
+// `s->output`.
+static bool motion_scale_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                              const struct stage *s)
+{
+    const int grid_w = s->input->params.w, grid_h = s->input->params.h;
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion vector scaling (%dx%d)", grid_w, grid_h);
+    if (!sh)
+        return false;
+
+    ident_t in  = bind_tex(sh, "flow", s->input);
+    ident_t out = bind_img(sh, "flow_out", s->output);
+
+    // clang-format off
+#pragma GLSL /* motion_scale_pass */                                            \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    if (all(lessThan(blk, ivec2(${const int: grid_w}, ${const int: grid_h})))) {\
+        vec2 scale = vec2(${float: obj->mv_scale[0]},                           \
+                          ${float: obj->mv_scale[1]});                          \
+        vec4 f = texelFetch($in, blk, 0);                                       \
+        imageStore($out, blk, vec4(f.xy * scale, f.zw));                        \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = grid_w,
+        .height = grid_h,
+    ));
 }
 
 // Like `field_create`, for a pyramid of `levels` fields, the first `w` x `h`.
@@ -2294,6 +2352,16 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_refine(gpu, obj, w, h, field, filled))
         goto error;
 
+    // The output is in pixels of the frames, the fields of the estimation in
+    // its own
+    for (enum dir d = 0; params->scale != 1.0f && d < NUM_DIRS; d++) {
+        const int fw = field[d]->params.w, fh = field[d]->params.h;
+        pl_tex scaled = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
+        if (!scaled)
+            goto error;
+        add_stage(obj, d, 0, &field[d], motion_scale_pass, scaled);
+    }
+
     for (enum dir d = 0; d < NUM_DIRS; d++)
         obj->dir[d].output = field[d];
 
@@ -2373,11 +2441,16 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
         return false;
     }
 
-    const int w = input->a.tex->params.w;
-    const int h = input->a.tex->params.h;
+    const int frame_w = input->a.tex->params.w;
+    const int frame_h = input->a.tex->params.h;
+    const int w = scaled_size(frame_w, params);
+    const int h = scaled_size(frame_h, params);
     if (!motion_setup(gpu, obj, w, h, params, input->direction,
                       input->features))
         return false;
+
+    obj->mv_scale[0] = (float) frame_w / w;
+    obj->mv_scale[1] = (float) frame_h / h;
 
     if (obj->sig_prev == input->a.sig && obj->sig_next == input->b.sig && obj->valid) {
         // Same frame pair as the previous call
