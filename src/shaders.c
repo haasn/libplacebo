@@ -1270,7 +1270,7 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
     const float k1 = ${const float: 1 - B / 3};     \
     const float k2 = ${const float: 2 * B - 3};     \
     const float k3 = ${const float: 2 - 1.5f * B};  \
-    vec2 size = vec2(textureSize($tex, 0));         \
+    vec2 size = ${texSize: tex};                    \
     vec2 f  = fract(pos * size + vec2(0.5));        \
     vec2 f2 = f * f;                                \
     vec2 f3 = f2 * f;                               \
