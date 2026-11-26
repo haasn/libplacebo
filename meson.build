@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '408': 'add pl_motion_estimate_params.fill_threshold',
       '407': 'add pl_motion_estimate_params.scale',
       '406': 'add pl_frame_interp_params.bicubic',
       '405': 'add pl_frame_interp_params.gather_mix_blend',

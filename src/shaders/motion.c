@@ -72,6 +72,9 @@ struct stage {
     pl_tex filled_out; // the same for `output`, or NULL for the final field
     int block_size;    // pixels of `level` per vector of `input`
     int parent_size;   // the same for `parent`
+
+    // Only for the fill, see `motion_fill_pass`
+    pl_tex_pyramid fill; // most visible vectors of the blocks of each level
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -283,6 +286,11 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Round trip distance, in pixels, at which `motion_check_pass` keeps 1/e of
 // its confidence in a vector.
 #define MOTION_CHECK_FALLOFF 4.0f
+
+// Number of levels of blocks that `motion_fill_pass` takes the vectors of
+// occluded content from, the largest being 2^MOTION_FILL_LEVELS flow texels
+// across.
+#define MOTION_FILL_LEVELS 7
 
 // Distance, in pixels, of the neighbouring vectors `frame_interp_gather_mix`
 // uses besides those at a pixel.
@@ -712,6 +720,7 @@ static bool params_eq(const struct pl_motion_estimate_params *a,
            a->pyramid_levels == b->pyramid_levels &&
            a->search_radius_coarse == b->search_radius_coarse &&
            a->search_radius_fine == b->search_radius_fine &&
+           a->fill_threshold == b->fill_threshold &&
            a->scale == b->scale;
 }
 
@@ -789,6 +798,11 @@ static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
 
     if (params->search_radius_coarse > 64 || params->search_radius_fine > 64) {
         PL_ERR(gpu, "pl_motion_estimate: search radii must be <= 64!");
+        return false;
+    }
+
+    if (!(params->fill_threshold >= 0.0f && params->fill_threshold <= 1.0f)) {
+        PL_ERR(gpu, "pl_motion_estimate: fill_threshold must be in [0, 1]!");
         return false;
     }
 
@@ -2087,6 +2101,129 @@ static pl_fmt field_fmt(pl_gpu gpu, enum pl_fmt_type type, int comps, int bits)
     return fmt;
 }
 
+// Reduces each 2x2 vectors of `s->input` to the most visible one, by `.w`,
+// into `s->output`, a level of the pyramid of `motion_fill_pass`.
+static bool motion_fill_reduce_pass(pl_dispatch dispatch,
+                                    struct sh_motion_obj *obj,
+                                    const struct stage *s)
+{
+    const int in_w = s->input->params.w, in_h = s->input->params.h;
+    const int out_w = s->output->params.w, out_h = s->output->params.h;
+
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion fill reduce (%dx%d)", out_w, out_h);
+    if (!sh)
+        return false;
+
+    ident_t in  = bind_tex(sh, "fill_in", s->input);
+    ident_t out = bind_img(sh, "fill_out", s->output);
+
+    // clang-format off
+#pragma GLSL /* motion_fill_reduce_pass */                                      \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    if (all(lessThan(blk, ivec2(${const int: out_w}, ${const int: out_h})))) {  \
+        vec4 best = vec4(0.0, 0.0, 0.0, -1.0);                                  \
+        for (int j = 0; j < 4; j++) {                                           \
+            ivec2 c = min(2 * blk + ivec2(j & 1, j >> 1), ivec2(                \
+                          ${const int: in_w - 1}, ${const int: in_h - 1}));     \
+            vec4 f = texelFetch($in, c, 0);                                     \
+            if (f.w > best.w)                                                   \
+                best = f;                                                       \
+        }                                                                       \
+        imageStore($out, blk, vec4(best.xy, 0.0, best.w));                      \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = out_w,
+        .height = out_h,
+    ));
+}
+
+// Fills in the vectors of `s->input` that are less visible than
+// `fill_threshold`, into `s->output`.
+//
+// Content that is occluded in the other frame cannot be matched, so its vector
+// is whatever happened to look similar. It most likely moves like the visible
+// content around it. So, from the largest block of `s->fill` down, each block
+// that holds such a vector takes over the result of the block around it if
+// that is more visible, mixed with its own vector by visibility, and so does
+// the vector.
+static bool motion_fill_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                             const struct stage *s)
+{
+    const int grid_w = s->input->params.w, grid_h = s->input->params.h;
+    const float thresh = obj->params.fill_threshold;
+    const int top = s->fill.num - 1;
+
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion fill (%dx%d)", grid_w, grid_h);
+    if (!sh)
+        return false;
+
+    ident_t flow = bind_tex(sh, "flow", s->input);
+    ident_t out  = bind_img(sh, "flow_out", s->output);
+
+    // clang-format off
+#pragma GLSL /* motion_fill_pass */                                             \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    if (all(lessThan(blk, ivec2(${const int: grid_w}, ${const int: grid_h})))) {\
+        const float thresh = ${const float: thresh};                            \
+        vec4 f = texelFetch($flow, blk, 0);                                     \
+        vec2 mv = f.xy;                                                         \
+        float vis = f.w;                                                        \
+        if (vis < thresh) {                                                     \
+            vec2 fill_mv, mv_i;                                                 \
+            float fill_vis, vis_i;
+    // clang-format on
+
+    for (int i = top; i >= 0; i--) {
+        pl_tex lvl_tex = s->fill.elem[i];
+        ident_t lvl = bind_tex(sh, "fill", lvl_tex);
+        const int lvl_w = lvl_tex->params.w, lvl_h = lvl_tex->params.h;
+
+        // clang-format off
+#pragma GLSL /* motion_fill_pass */                                             \
+            {                                                                   \
+                ivec2 p = min(blk >> ${const int: i + 1},                       \
+                              ivec2(${const int: lvl_w - 1},                    \
+                                    ${const int: lvl_h - 1}));                  \
+                vec4 l = texelFetch($lvl, p, 0);                                \
+                mv_i = l.xy;                                                    \
+                vis_i = l.w;                                                    \
+            }                                                                   \
+            @if (i == top) {                                                    \
+                fill_mv = mv_i;                                                 \
+                fill_vis = vis_i;                                               \
+            @} else {                                                           \
+                if (vis_i < thresh && fill_vis > vis_i) {                       \
+                    fill_mv = (vis_i * mv_i + fill_vis * fill_mv)               \
+                            / (vis_i + fill_vis);                               \
+                } else {                                                        \
+                    fill_mv = mv_i;                                             \
+                    fill_vis = vis_i;                                           \
+                }                                                               \
+            @}
+        // clang-format on
+    }
+
+    // clang-format off
+#pragma GLSL /* motion_fill_pass */                                             \
+            if (fill_vis > vis)                                                 \
+                mv = (vis * mv + fill_vis * fill_mv) / (vis + fill_vis);        \
+        }                                                                       \
+        imageStore($out, blk, vec4(mv, f.zw));                                  \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = grid_w,
+        .height = grid_h,
+    ));
+}
+
 // The field is owned by `obj`. Returns NULL on failure.
 static pl_tex field_create(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                            enum pl_fmt_type type, int comps, int bits)
@@ -2351,6 +2488,29 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
     if (!motion_setup_refine(gpu, obj, w, h, field, filled))
         goto error;
+
+    for (enum dir d = 0; params->fill_threshold > 0.0f && d < NUM_DIRS; d++) {
+        const int fw = PL_DIV_UP(field[d]->params.w, 2);
+        const int fh = PL_DIV_UP(field[d]->params.h, 2);
+        const int fill_levels = PL_MIN(MOTION_FILL_LEVELS,
+                                       pl_pyramid_max_levels(fw, fh));
+        pl_tex_pyramid fill;
+        if (!pyramid_create(gpu, obj, &fill, fill_levels, fw, fh,
+                            PL_FMT_FLOAT, 4, 16))
+            goto error;
+
+        pl_tex reduced = field[d];
+        for (int i = 0; i < fill_levels; i++)
+            add_stage(obj, d, 0, &reduced, motion_fill_reduce_pass, fill.elem[i]);
+
+        const int ow = field[d]->params.w, oh = field[d]->params.h;
+        pl_tex out = field_create(gpu, obj, ow, oh, PL_FMT_FLOAT, 4, 16);
+        if (!out)
+            goto error;
+        struct stage *fill_stage = add_stage(obj, d, 0, &field[d],
+                                             motion_fill_pass, out);
+        fill_stage->fill = fill;
+    }
 
     // The output is in pixels of the frames, the fields of the estimation in
     // its own
