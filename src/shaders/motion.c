@@ -2274,6 +2274,22 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     return true;
 }
 
+static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
+                                int w, int h, pl_fmt fmt)
+{
+    int refine[MOTION_MAX_REFINE_PASSES];
+    const int num_refine = refine_plan(&obj->params, refine);
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        if (!(obj->direction & (1 << d)))
+            continue;
+        if (!refine_pyramid_recreate(gpu, obj, &obj->dir[d].fine, w, h,
+                                     refine, num_refine, fmt))
+            return false;
+    }
+
+    return true;
+}
+
 // Creates all GPU objects needed for this motion estimation call. Whenever the
 // dimensions, parameters, directions or features change, this recreates the
 // entire state from scratch, discarding the temporal state.
@@ -2335,15 +2351,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_search(gpu, obj, levels, flow_params))
         goto error;
 
-    int refine[MOTION_MAX_REFINE_PASSES];
-    const int num_refine = refine_plan(params, refine);
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        if (!refine_pyramid_recreate(gpu, obj, &obj->dir[d].fine, w, h,
-                                     refine, num_refine, mv_fmt))
-            goto error;
-    }
+    if (!motion_setup_refine(gpu, obj, w, h, mv_fmt))
+        goto error;
 
     // Only the levels below the top one compensate the gain
     for (enum dir d = 0; levels > 1 && d < NUM_DIRS; d++) {
