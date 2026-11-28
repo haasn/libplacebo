@@ -2112,7 +2112,9 @@ static pl_fmt field_fmt(pl_gpu gpu, enum pl_fmt_type type, int comps, int bits)
 }
 
 // Reduces each 2x2 vectors of `s->input` to the most visible one, by `.w`,
-// into `s->output`, a level of the pyramid of `motion_fill_pass`.
+// into `s->output`, a level of the pyramid of `motion_fill_pass`. Also keeps
+// the least visibility, for `motion_fill_pass` to skip the blocks that need no
+// filling.
 static bool motion_fill_reduce_pass(pl_dispatch dispatch,
                                     struct sh_motion_obj *obj,
                                     const struct stage *s)
@@ -2133,14 +2135,16 @@ static bool motion_fill_reduce_pass(pl_dispatch dispatch,
     ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
     if (all(lessThan(blk, ivec2(${const int: out_w}, ${const int: out_h})))) {  \
         vec4 best = vec4(0.0, 0.0, 0.0, -1.0);                                  \
+        float least = 1.0;                                                      \
         for (int j = 0; j < 4; j++) {                                           \
             ivec2 c = min(2 * blk + ivec2(j & 1, j >> 1), ivec2(                \
                           ${const int: in_w - 1}, ${const int: in_h - 1}));     \
             vec4 f = texelFetch($in, c, 0);                                     \
+            least = min(least, f.w);                                            \
             if (f.w > best.w)                                                   \
                 best = f;                                                       \
         }                                                                       \
-        imageStore($out, blk, vec4(best.xy, 0.0, best.w));                      \
+        imageStore($out, blk, vec4(best.xy, least, best.w));                    \
     }
     // clang-format on
 
@@ -2163,67 +2167,76 @@ static bool motion_fill_reduce_pass(pl_dispatch dispatch,
 static bool motion_fill_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                              const struct stage *s)
 {
-    const int grid_w = s->input->params.w, grid_h = s->input->params.h;
+    const int out_w = s->input->params.w, out_h = s->input->params.h;
+    pl_tex base_tex = s->fill.elem[0];
+    const int grid_w = base_tex->params.w, grid_h = base_tex->params.h;
     const float thresh = obj->params.fill_threshold;
     const int top = s->fill.num - 1;
 
     pl_shader sh = pass_begin(dispatch, 16, 16, 0,
-                              "motion fill (%dx%d)", grid_w, grid_h);
+                              "motion fill (%dx%d)", out_w, out_h);
     if (!sh)
         return false;
 
     ident_t flow = bind_tex(sh, "flow", s->input);
     ident_t out  = bind_img(sh, "flow_out", s->output);
+    ident_t base = bind_tex(sh, "fill_base", base_tex);
 
+    // One thread per 2x2 texels, which share the blocks they are filled from
     // clang-format off
 #pragma GLSL /* motion_fill_pass */                                             \
     ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
-    if (all(lessThan(blk, ivec2(${const int: grid_w}, ${const int: grid_h})))) {\
-        const float thresh = ${const float: thresh};                            \
-        vec4 f = texelFetch($flow, blk, 0);                                     \
-        vec2 mv = f.xy;                                                         \
-        float vis = f.w;                                                        \
-        if (vis < thresh) {                                                     \
-            vec2 fill_mv, mv_i;                                                 \
-            float fill_vis, vis_i;
+    const float thresh = ${const float: thresh};                                \
+    vec2 fill_mv = vec2(0.0), mv_i;                                             \
+    float fill_vis = 0.0, vis_i;                                                \
+    bool inside = all(lessThan(blk, ivec2(${const int: grid_w},                 \
+                                          ${const int: grid_h})));              \
+    if (inside && texelFetch($base, blk, 0).z < thresh) {
     // clang-format on
 
     for (int i = top; i >= 0; i--) {
         pl_tex lvl_tex = s->fill.elem[i];
-        ident_t lvl = bind_tex(sh, "fill", lvl_tex);
+        ident_t lvl = i ? bind_tex(sh, "fill", lvl_tex) : base;
         const int lvl_w = lvl_tex->params.w, lvl_h = lvl_tex->params.h;
 
         // clang-format off
 #pragma GLSL /* motion_fill_pass */                                             \
-            {                                                                   \
-                ivec2 p = min(blk >> ${const int: i + 1},                       \
-                              ivec2(${const int: lvl_w - 1},                    \
-                                    ${const int: lvl_h - 1}));                  \
-                vec4 l = texelFetch($lvl, p, 0);                                \
-                mv_i = l.xy;                                                    \
-                vis_i = l.w;                                                    \
-            }                                                                   \
-            @if (i == top) {                                                    \
+        {                                                                       \
+            ivec2 p = min(blk >> ${const int: i},                               \
+                          ivec2(${const int: lvl_w - 1},                        \
+                                ${const int: lvl_h - 1}));                      \
+            vec4 l = texelFetch($lvl, p, 0);                                    \
+            mv_i = l.xy;                                                        \
+            vis_i = l.w;                                                        \
+        }                                                                       \
+        @if (i == top) {                                                        \
+            fill_mv = mv_i;                                                     \
+            fill_vis = vis_i;                                                   \
+        @} else {                                                               \
+            if (vis_i < thresh && fill_vis > vis_i) {                           \
+                fill_mv = (vis_i * mv_i + fill_vis * fill_mv)                   \
+                        / (vis_i + fill_vis);                                   \
+            } else {                                                            \
                 fill_mv = mv_i;                                                 \
                 fill_vis = vis_i;                                               \
-            @} else {                                                           \
-                if (vis_i < thresh && fill_vis > vis_i) {                       \
-                    fill_mv = (vis_i * mv_i + fill_vis * fill_mv)               \
-                            / (vis_i + fill_vis);                               \
-                } else {                                                        \
-                    fill_mv = mv_i;                                             \
-                    fill_vis = vis_i;                                           \
-                }                                                               \
-            @}
+            }                                                                   \
+        @}
         // clang-format on
     }
 
     // clang-format off
 #pragma GLSL /* motion_fill_pass */                                             \
-            if (fill_vis > vis)                                                 \
-                mv = (vis * mv + fill_vis * fill_mv) / (vis + fill_vis);        \
-        }                                                                       \
-        imageStore($out, blk, vec4(mv, f.zw));                                  \
+    }                                                                           \
+    for (int j = 0; inside && j < 4; j++) {                                     \
+        ivec2 c = 2 * blk + ivec2(j & 1, j >> 1);                               \
+        if (any(greaterThanEqual(c, ivec2(${const int: out_w},                  \
+                                          ${const int: out_h}))))               \
+            continue;                                                           \
+        vec4 res = texelFetch($flow, c, 0);                                     \
+        float vis = res.w;                                                      \
+        if (vis < thresh && fill_vis > vis)                                     \
+            res.xy = (vis * res.xy + fill_vis * fill_mv) / (vis + fill_vis);    \
+        imageStore($out, c, res);                                               \
     }
     // clang-format on
 
