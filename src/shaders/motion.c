@@ -2311,16 +2311,13 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
             return false;
     }
 
-    // From the coarsest, each refining the field of the previous one, with the
-    // gain of the levels below the top one, if any
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->direction & (1 << d)))
-            continue;
-
-        const pl_tex_pyramid *fine = &obj->dir[d].fine;
-        for (int i = num - 1; i >= 0; i--) {
-            stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
-            add_stage(obj, d, 0, &flow[d], pass, fine->elem[i]);
+    // Interleave directions, starting with the coarsest
+    for (int i = num - 1; i >= 0; i--) {
+        stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
+        for (enum dir d = 0; d < NUM_DIRS; d++) {
+            if (!(obj->direction & (1 << d)))
+                continue;
+            add_stage(obj, d, 0, &flow[d], pass, obj->dir[d].fine.elem[i]);
         }
     }
 
