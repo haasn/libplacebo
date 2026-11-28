@@ -2544,12 +2544,15 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     if (!pl_pyramid_build(gpu, input->dispatch, &obj->dir[BWD].input))
         goto error;
 
+    // Both directions level by level, the forward one first: the temporal
+    // prior of the backward search reads the smoothed forward field of the
+    // same level
     bool ok = true;
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(input->direction & (1 << d)))
-            continue;
+    for (int i = levels - 1; ok && i >= 0; i--) {
+        for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
+            if (!(input->direction & (1 << d)))
+                continue;
 
-        for (int i = levels - 1; ok && i >= 0; i--) {
             const struct motion_dir *dir = &obj->dir[d];
             const struct stage search = {
                 .dir    = d,
@@ -2574,9 +2577,11 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
             if (ok && i == levels - 1 && i > 0)
                 ok = motion_gain_pass(input->dispatch, obj, &gain);
         }
+    }
 
-        if (!ok)
-            break;
+    for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
+        if (!(input->direction & (1 << d)))
+            continue;
 
         if (obj->dir[d].fine.num) {
             // The gain is that of the levels below the top one, if any
