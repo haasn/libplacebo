@@ -2259,6 +2259,21 @@ static bool estimate_quality(pl_dispatch dispatch,
     return true;
 }
 
+static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
+                                int levels,
+                                const struct pl_tex_params *flow_params)
+{
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        if (!(obj->direction & (1 << d)))
+            continue;
+        if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].raw,    levels, flow_params) ||
+            !pl_pyramid_recreate(gpu, obj, &obj->dir[d].coarse, levels, flow_params))
+            return false;
+    }
+
+    return true;
+}
+
 // Creates all GPU objects needed for this motion estimation call. Whenever the
 // dimensions, parameters, directions or features change, this recreates the
 // entire state from scratch, discarding the temporal state.
@@ -2317,15 +2332,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = true,
     );
 
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].raw, levels,
-                                 flow_params) ||
-            !pl_pyramid_recreate(gpu, obj, &obj->dir[d].coarse, levels,
-                                 flow_params))
-            goto error;
-    }
+    if (!motion_setup_search(gpu, obj, levels, flow_params))
+        goto error;
 
     int refine[MOTION_MAX_REFINE_PASSES];
     const int num_refine = refine_plan(params, refine);
