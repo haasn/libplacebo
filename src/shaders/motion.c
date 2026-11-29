@@ -614,7 +614,7 @@ pl_tex pl_motion_get_flow(pl_shader_obj state, enum pl_motion_direction dir)
                                               struct sh_motion_obj);
     // `dir` cannot name `PL_MOTION_BOTH`, we can only return one flow field.
     const int d = dir_index(dir);
-    if (!obj || d < 0 || !(obj->valid & dir))
+    if (!obj || d < 0 || !(obj->valid & obj->direction & dir))
         return NULL;
 
     return final_flow(&obj->dir[d]);
@@ -626,7 +626,7 @@ pl_tex pl_motion_get_quality(pl_shader_obj state, enum pl_motion_direction dir)
                                               struct sh_motion_obj);
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_QUALITY) ||
-        !(obj->valid & dir))
+        !(obj->valid & obj->direction & dir))
         return NULL;
 
     return obj->dir[d].quality;
@@ -638,7 +638,7 @@ pl_tex pl_motion_get_occlusion(pl_shader_obj state, enum pl_motion_direction dir
                                               struct sh_motion_obj);
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_OCCLUSION) ||
-        !(obj->valid & dir))
+        !(obj->valid & obj->direction & dir))
         return NULL;
 
     return obj->dir[d].occlusion;
@@ -663,7 +663,7 @@ pl_buf pl_motion_get_global_buf(pl_shader_obj state,
     // motion vector.
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_GLOBAL) ||
-        !(obj->valid & dir))
+        !(obj->valid & obj->direction & dir))
         return NULL;
 
     return obj->dir[d].global_flow;
@@ -794,12 +794,6 @@ static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
     if (input->direction & ~(unsigned) PL_MOTION_BOTH || !input->direction) {
         PL_ERR(gpu, "pl_motion_estimate: invalid direction %d!",
                (int) input->direction);
-        return false;
-    }
-
-    if ((input->features & PL_MOTION_OCCLUSION) && input->direction != PL_MOTION_BOTH) {
-        PL_ERR(gpu, "pl_motion_estimate: PL_MOTION_OCCLUSION requires "
-               "PL_MOTION_BOTH!");
         return false;
     }
 
@@ -1072,7 +1066,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     if (d == FWD && (obj->valid & PL_MOTION_BACKWARD)) {
         prior_kind = MOTION_PRIOR_NEGATE;
         prior_field = &obj->dir[BWD].coarse;
-    } else if (d == BWD && (obj->direction & PL_MOTION_FORWARD)) {
+    } else if (d == BWD) {
         prior_kind = MOTION_PRIOR_INVERT;
         prior_field = &obj->dir[FWD].coarse;
     }
@@ -2175,22 +2169,28 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     ));
 }
 
-// Estimates the occlusion maps of both directions, from each other's fields.
+// Estimates the occlusion maps of every direction in `obj->direction`, from
+// the fields of both directions.
 static bool estimate_occlusion(pl_dispatch dispatch,
                                const struct sh_motion_obj *obj)
 {
-    pl_assert(obj->valid == PL_MOTION_BOTH);
-    return motion_occlusion_pass(dispatch, obj, FWD) &&
-           motion_occlusion_pass(dispatch, obj, BWD);
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        if (!(obj->direction & (1 << d)))
+            continue;
+        if (!motion_occlusion_pass(dispatch, obj, d))
+            return false;
+    }
+
+    return true;
 }
 
 // Estimates the quality of the vectors of every direction in
-// `obj->valid`, from the luma of the frames they were estimated between.
+// `obj->direction`, from the luma of the frames they were estimated between.
 static bool estimate_quality(pl_dispatch dispatch,
                              const struct sh_motion_obj *obj)
 {
     for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->valid & (1 << d)))
+        if (!(obj->direction & (1 << d)))
             continue;
         if (!motion_quality_pass(dispatch, obj, d))
             return false;
@@ -2222,8 +2222,6 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 pl_tex flow[NUM_DIRS])
 {
     for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->direction & (1 << d)))
-            continue;
         if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].raw,    levels, flow_params) ||
             !pl_pyramid_recreate(gpu, obj, &obj->dir[d].coarse, levels, flow_params))
             return false;
@@ -2234,9 +2232,6 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     // same level. Each level is seeded by the smoothed field above it.
     for (int i = levels - 1; i >= 0; i--) {
         for (enum dir d = 0; d < NUM_DIRS; d++) {
-            if (!(obj->direction & (1 << d)))
-                continue;
-
             const struct motion_dir *dir = &obj->dir[d];
             add_stage(obj, d, i, &flow[d], motion_search_pass, dir->raw.elem[i]);
             add_stage(obj, d, i, &flow[d], motion_smooth_pass, dir->coarse.elem[i]);
@@ -2255,8 +2250,6 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
     int refine[MOTION_MAX_REFINE_PASSES];
     const int num = refine_plan(&obj->params, refine);
     for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->direction & (1 << d)))
-            continue;
         pl_tex_pyramid *fine = &obj->dir[d].fine;
         if (!refine_pyramid_recreate(gpu, obj, fine, w, h, refine, num, fmt))
             return false;
@@ -2265,11 +2258,8 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
     // Interleave directions, starting with the coarsest
     for (int i = num - 1; i >= 0; i--) {
         stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
-        for (enum dir d = 0; d < NUM_DIRS; d++) {
-            if (!(obj->direction & (1 << d)))
-                continue;
+        for (enum dir d = 0; d < NUM_DIRS; d++)
             add_stage(obj, d, 0, &flow[d], pass, obj->dir[d].fine.elem[i]);
-        }
     }
 
     return true;
@@ -2343,8 +2333,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
     // Only the levels below the top one compensate the gain
     for (enum dir d = 0; levels > 1 && d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
         obj->dir[d].gain = pl_buf_create(gpu, pl_buf_params(
             .size        = sizeof(float),
             .storable    = true,
@@ -2374,6 +2362,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         }
 
         for (enum dir d = 0; d < NUM_DIRS; d++) {
+            if (!(direction & (1 << d)))
+                continue;
             pl_tex flow = final_flow(&obj->dir[d]);
             const int ow = flow->params.w, oh = flow->params.h;
             bool ok = pl_tex_recreate(gpu, &obj->dir[d].occlusion, pl_tex_params(
@@ -2529,7 +2519,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     if (!ok)
         goto error;
 
-    obj->valid = input->direction;
+    obj->valid = PL_MOTION_BOTH;
 
     if (input->features & PL_MOTION_OCCLUSION) {
         if (!estimate_occlusion(input->dispatch, obj))

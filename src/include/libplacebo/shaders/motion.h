@@ -174,7 +174,7 @@ PL_API pl_tex pl_motion_get_quality(pl_shader_obj state,
 // content of each vector is to be occluded in the target frame, from 0.0 for
 // visible to 1.0 for occluded content.
 //
-// See pl_motion_get_flow(), PL_MOTION_OCCLUSION. Requires PL_MOTION_BOTH.
+// See pl_motion_get_flow(), PL_MOTION_OCCLUSION.
 PL_API pl_tex pl_motion_get_occlusion(pl_shader_obj state,
                                       enum pl_motion_direction dir);
 
