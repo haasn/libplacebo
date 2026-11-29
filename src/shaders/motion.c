@@ -1813,13 +1813,6 @@ motion_refine_1x1_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
-// Block size that a refine pass refines blocks of `bs` pixels squared into.
-// Consistent with the passes planned by refine_plan(), from the coarsest.
-static int refine_size(int bs)
-{
-    return bs > 4 ? 4 : 1;
-}
-
 // Returns the number of refine passes needed, and the block size of each
 static int refine_plan(const struct pl_motion_estimate_params *params,
                        int plan[MOTION_MAX_REFINE_PASSES])
@@ -1856,33 +1849,6 @@ static bool refine_pyramid_recreate(pl_gpu gpu, void *alloc,
                         "flow field!", fw, fh);
             return false;
         }
-    }
-
-    return true;
-}
-
-// Refines `obj->dir[d].coarse` into the levels of `fine`, from the coarsest.
-static bool refine_flow(pl_dispatch dispatch, struct sh_motion_obj *obj,
-                        enum dir d)
-{
-    const pl_tex_pyramid *fine = &obj->dir[d].fine;
-    pl_tex flow = pl_pyramid_base(obj->dir[d].coarse);
-    int size = obj->params.block_size_coarse;
-    for (int i = fine->num - 1; i >= 0; i--) {
-        size = refine_size(size);
-        const struct stage s = { .dir = d, .input = flow, .output = fine->elem[i] };
-        bool ok;
-        switch (size) {
-        case 4:
-            ok = motion_refine_4x4_pass(dispatch, obj, &s);
-            break;
-        case 1:
-            ok = motion_refine_1x1_pass(dispatch, obj, &s);
-            break;
-        }
-        if (!ok)
-            return false;
-        flow = fine->elem[i];
     }
 
     return true;
@@ -2301,7 +2267,8 @@ static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int levels,
-                                const struct pl_tex_params *flow_params)
+                                const struct pl_tex_params *flow_params,
+                                pl_tex flow[NUM_DIRS])
 {
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(obj->direction & (1 << d)))
@@ -2314,7 +2281,6 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     // Both directions level by level, the forward one first: the temporal
     // prior of the backward search reads the smoothed forward field of the
     // same level. Each level is seeded by the smoothed field above it.
-    pl_tex flow[NUM_DIRS] = {0};
     for (int i = levels - 1; i >= 0; i--) {
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             if (!(obj->direction & (1 << d)))
@@ -2332,16 +2298,30 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 }
 
 static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, pl_fmt fmt)
+                                int w, int h, pl_fmt fmt,
+                                pl_tex flow[NUM_DIRS])
 {
     int refine[MOTION_MAX_REFINE_PASSES];
-    const int num_refine = refine_plan(&obj->params, refine);
+    const int num = refine_plan(&obj->params, refine);
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(obj->direction & (1 << d)))
             continue;
-        if (!refine_pyramid_recreate(gpu, obj, &obj->dir[d].fine, w, h,
-                                     refine, num_refine, fmt))
+        pl_tex_pyramid *fine = &obj->dir[d].fine;
+        if (!refine_pyramid_recreate(gpu, obj, fine, w, h, refine, num, fmt))
             return false;
+    }
+
+    // From the coarsest, each refining the field of the previous one, with the
+    // gain of the levels below the top one, if any
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        if (!(obj->direction & (1 << d)))
+            continue;
+
+        const pl_tex_pyramid *fine = &obj->dir[d].fine;
+        for (int i = num - 1; i >= 0; i--) {
+            stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
+            add_stage(obj, d, 0, &flow[d], pass, fine->elem[i]);
+        }
     }
 
     return true;
@@ -2405,10 +2385,12 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = true,
     );
 
-    if (!motion_setup_search(gpu, obj, levels, flow_params))
+    // The latest field of each direction, that the next stages start from
+    pl_tex field[NUM_DIRS] = {0};
+    if (!motion_setup_search(gpu, obj, levels, flow_params, field))
         goto error;
 
-    if (!motion_setup_refine(gpu, obj, w, h, mv_fmt))
+    if (!motion_setup_refine(gpu, obj, w, h, mv_fmt, field))
         goto error;
 
     // Only the levels below the top one compensate the gain
@@ -2589,18 +2571,6 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     for (int i = 0; ok && i < obj->stages.num; i++) {
         const struct stage *s = &obj->stages.elem[i];
         ok = s->pass(input->dispatch, obj, s);
-    }
-
-    for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
-        if (!(input->direction & (1 << d)))
-            continue;
-
-        if (obj->dir[d].fine.num) {
-            // The gain is that of the levels below the top one, if any
-            ok = refine_flow(input->dispatch, obj, d);
-            if (!ok)
-                break;
-        }
     }
 
     for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
