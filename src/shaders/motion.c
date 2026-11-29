@@ -79,8 +79,8 @@ struct sh_motion_obj {
     enum pl_motion_direction direction;
     enum pl_motion_feature features;
 
-    // Which directions of `dir` are currently valid
-    enum pl_motion_direction valid;
+    // Whether `dir` was successfully computed for the previous frame pair
+    bool valid;
 
     // --- Inputs/outputs for the current frame pair, in each direction
     struct motion_dir {
@@ -106,10 +106,6 @@ struct sh_motion_obj {
 
     // LUTs for the motion search candidate ordering
     pl_shader_obj cand_lut[2];
-
-    // Whether we have the input pyramid of the previous call's `b` frame
-    // already stored in `dir[FWD].input`
-    bool skip_input;
 };
 
 // The final flow field of `dir`, at the finest resolution it was refined to.
@@ -583,8 +579,7 @@ static void invalidate_temporal(pl_gpu gpu, struct sh_motion_obj *obj,
     PL_DEBUG(gpu, "pl_motion: discarding temporal state: %s", reason);
 
     obj->sig_prev = obj->sig_next = 0;
-    obj->valid = 0;
-    obj->skip_input = false;
+    obj->valid = false;
 }
 
 int pl_motion_num_blocks(int w, int h,
@@ -614,7 +609,7 @@ pl_tex pl_motion_get_flow(pl_shader_obj state, enum pl_motion_direction dir)
                                               struct sh_motion_obj);
     // `dir` cannot name `PL_MOTION_BOTH`, we can only return one flow field.
     const int d = dir_index(dir);
-    if (!obj || d < 0 || !(obj->valid & obj->direction & dir))
+    if (!obj || d < 0 || !obj->valid || !(obj->direction & dir))
         return NULL;
 
     return final_flow(&obj->dir[d]);
@@ -626,7 +621,7 @@ pl_tex pl_motion_get_quality(pl_shader_obj state, enum pl_motion_direction dir)
                                               struct sh_motion_obj);
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_QUALITY) ||
-        !(obj->valid & obj->direction & dir))
+        !obj->valid || !(obj->direction & dir))
         return NULL;
 
     return obj->dir[d].quality;
@@ -638,7 +633,7 @@ pl_tex pl_motion_get_occlusion(pl_shader_obj state, enum pl_motion_direction dir
                                               struct sh_motion_obj);
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_OCCLUSION) ||
-        !(obj->valid & obj->direction & dir))
+        !obj->valid || !(obj->direction & dir))
         return NULL;
 
     return obj->dir[d].occlusion;
@@ -663,7 +658,7 @@ pl_buf pl_motion_get_global_buf(pl_shader_obj state,
     // motion vector.
     const int d = dir_index(dir);
     if (!obj || d < 0 || !(obj->features & PL_MOTION_GLOBAL) ||
-        !(obj->valid & obj->direction & dir))
+        !obj->valid || !(obj->direction & dir))
         return NULL;
 
     return obj->dir[d].global_flow;
@@ -1063,7 +1058,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // level of the motion search pyramid.
     enum motion_prior prior_kind = MOTION_PRIOR_SAME;
     const pl_tex_pyramid *prior_field = field;
-    if (d == FWD && (obj->valid & PL_MOTION_BACKWARD)) {
+    if (d == FWD && obj->valid) {
         prior_kind = MOTION_PRIOR_NEGATE;
         prior_field = &obj->dir[BWD].coarse;
     } else if (d == BWD) {
@@ -1071,8 +1066,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         prior_field = &obj->dir[FWD].coarse;
     }
 
-    const bool use_prior = prior_kind != MOTION_PRIOR_SAME ||
-                           (obj->valid & (1 << d));
+    const bool use_prior = prior_kind != MOTION_PRIOR_SAME || obj->valid;
     pl_tex prior_tex = use_prior ? prior_field->elem[level] : NULL;
 
     struct motion_geometry geometry;
@@ -2470,9 +2464,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
                       input->features))
         return false;
 
-    if (obj->sig_prev == input->a.sig && obj->sig_next == input->b.sig &&
-        (obj->valid & input->direction) == input->direction)
-    {
+    if (obj->sig_prev == input->a.sig && obj->sig_next == input->b.sig && obj->valid) {
         // Same frame pair as the previous call
         return true;
     }
@@ -2489,7 +2481,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
 
     // Upon cold start or after reset, build the image pyramid for frame `a`,
     // use cached pyramid otherwise.
-    if (!obj->skip_input) {
+    if (!obj->valid) {
         if (!convert_to_luma(input->dispatch, &input->a,
                              obj->dir[FWD].input.elem[0]))
         {
@@ -2519,8 +2511,6 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     if (!ok)
         goto error;
 
-    obj->valid = PL_MOTION_BOTH;
-
     if (input->features & PL_MOTION_OCCLUSION) {
         if (!estimate_occlusion(input->dispatch, obj))
             goto error;
@@ -2535,7 +2525,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     // Reuse frame `b`'s luma pyramid as the next frame `a`, and `a`'s buffers
     // for the next frame `b`.
     PL_SWAP(obj->dir[FWD].input, obj->dir[BWD].input);
-    obj->skip_input = true;
+    obj->valid = true;
 
     return true;
 
