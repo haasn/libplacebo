@@ -51,6 +51,14 @@ static int dir_index(enum pl_motion_direction dir)
     }
 }
 
+// One pass of the estimation
+struct stage {
+    enum dir dir;  // direction it estimates
+    int level;     // level of the luma pyramids it works on
+    pl_tex input;  // field it reads, or NULL
+    pl_tex output; // field it writes
+};
+
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
 struct sh_motion_obj {
     // --- Current motion estimation state metadata
@@ -1021,20 +1029,23 @@ enum motion_prior {
     MOTION_PRIOR_INVERT, // the opposite direction, from the other frame
 };
 
-// Dispatches the motion search shader for every block of `out_tex`.
+// Dispatches the motion search shader for every block of `s->output`.
 //
 // Uses the sum of squared distances (SSD) to compute the most likely
 // motion vector that describes the motion of a block of pixels from one
-// frame to the next.
+// frame to the next. The search is seeded by the vectors of `s->input`,
+// if not NULL.
 static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
-                               enum dir d, int level)
+                               const struct stage *s)
 {
     pl_gpu gpu = pl_dispatch_gpu(dispatch);
+    const enum dir d = s->dir;
+    const int level = s->level;
     const struct motion_dir *dir = &obj->dir[d];
     const pl_tex_pyramid *field = &dir->coarse;
     pl_tex prev_tex = dir->input.elem[level];
     pl_tex next_tex = obj->dir[!d].input.elem[level];
-    pl_tex out_tex = dir->raw.elem[level];
+    pl_tex parent_tex = s->input, out_tex = s->output;
 
     // The top level has no vectors of a coarser level to start from,
     // so it compares the blocks without their means: a change in
@@ -1046,11 +1057,6 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const bool base = flow == pl_pyramid_base(*field);
     const bool coarsest = top && !base;
     pl_buf gain_buf = top ? NULL : dir->gain;
-
-    // Use the parent motion search to seed this levels search, for
-    // all levels but the coarsest. The parent is the motion field
-    // after smoothing.
-    pl_tex parent_tex = top ? NULL : field->elem[level + 1];
 
     // Seed the motion search using the prior at the corresponding
     // level of the motion search pyramid.
@@ -2537,7 +2543,15 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
             continue;
 
         for (int i = levels - 1; ok && i >= 0; i--) {
-            ok = motion_search_pass(input->dispatch, obj, d, i) &&
+            const struct motion_dir *dir = &obj->dir[d];
+            const struct stage search = {
+                .dir    = d,
+                .level  = i,
+                // Seed all levels but the coarsest from the smoothed parent
+                .input  = i == levels - 1 ? NULL : dir->coarse.elem[i + 1],
+                .output = dir->raw.elem[i],
+            };
+            ok = motion_search_pass(input->dispatch, obj, &search) &&
                  motion_smooth_pass(input->dispatch, obj, d, i);
             if (ok && i == levels - 1 && i > 0)
                 ok = motion_gain_pass(input->dispatch, obj, d);
