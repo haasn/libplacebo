@@ -91,6 +91,7 @@ struct sh_motion_obj {
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
+        pl_tex output;         // flow field with quality and visibility, or NULL
         pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
 
@@ -563,6 +564,7 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
         pl_buf_destroy(gpu, &obj->dir[d].gain);
         pl_tex_destroy(gpu, &obj->dir[d].occlusion);
         pl_tex_destroy(gpu, &obj->dir[d].quality);
+        pl_tex_destroy(gpu, &obj->dir[d].output);
         pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
     pl_buf_destroy(gpu, &obj->scratch.hist);
@@ -1998,6 +2000,41 @@ static bool motion_quality_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
+// TODO: delete this pass once the quality/occlusion are computed in-band
+static bool motion_output_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                               const struct stage *s)
+{
+    const struct motion_dir *dir = &obj->dir[s->dir];
+    pl_tex flow_tex = s->input;
+    const int grid_w = flow_tex->params.w, grid_h = flow_tex->params.h;
+
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion output (%dx%d)", grid_w, grid_h);
+    if (!sh)
+        return false;
+
+    ident_t flow = bind_tex(sh, "flow", flow_tex);
+    ident_t q = bind_tex(sh, "quality", dir->quality);
+    ident_t occl = bind_tex(sh, "occlusion", dir->occlusion);
+    ident_t out = bind_img(sh, "flow_out", s->output);
+
+    // clang-format off
+#pragma GLSL /* motion_output_pass */                                           \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    if (all(lessThan(blk, ivec2(${const int: grid_w}, ${const int: grid_h})))) {\
+        imageStore($out, blk, vec4(texelFetch($flow, blk, 0).xy,                \
+                                   texelFetch($q, blk, 0).x,                    \
+                                   1.0 - texelFetch($occl, blk, 0).x));         \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = grid_w,
+        .height = grid_h,
+    ));
+}
+
 // Two contiguous histograms describing the global motion in the frame.
 // One histogram for each component of the motion vector (x,y).
 static const struct pl_buffer_var global_hist_var = {
@@ -2378,6 +2415,37 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             }
 
             add_stage(obj, d, 0, &flow, motion_quality_pass, obj->dir[d].quality);
+        }
+    }
+
+    if ((features & PL_MOTION_QUALITY) && (features & PL_MOTION_OCCLUSION)) {
+        pl_fmt out_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
+                                     PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+        if (!out_fmt) {
+            PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
+                        "four component float format available!");
+            goto error;
+        }
+
+        for (enum dir d = 0; d < NUM_DIRS; d++) {
+            if (!(direction & (1 << d)))
+                continue;
+            pl_tex flow = final_flow(&obj->dir[d]);
+            const int ow = flow->params.w, oh = flow->params.h;
+            bool ok = pl_tex_recreate(gpu, &obj->dir[d].output, pl_tex_params(
+                .w          = ow,
+                .h          = oh,
+                .format     = out_fmt,
+                .sampleable = true,
+                .storable   = true,
+            ));
+            if (!ok) {
+                PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d "
+                            "output field!", ow, oh);
+                goto error;
+            }
+
+            add_stage(obj, d, 0, &field[d], motion_output_pass, obj->dir[d].output);
         }
     }
 
