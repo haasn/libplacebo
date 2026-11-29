@@ -1611,16 +1611,18 @@ error:
     return false;
 }
 
-// Writes a vector for every 4x4 sub-block of `out_tex`: of the vectors of the
-// 3x3 blocks around it in `flow_tex` (of `block_size_coarse` pixels squared),
+// Writes a vector for every 4x4 sub-block of `s->output`: of the vectors of the
+// 3x3 blocks around it in `s->input` (of `block_size_coarse` pixels squared),
 // and of `MOTION_REFINE_4X4_RINGS` rings of blocks further away, the one that
 // best matches the sub-block and a border of one pixel around it. The vector of
 // the sub-block's own block is preferred by a margin of one code value (8 bit).
 static bool
-motion_refine_4x4_pass(pl_dispatch dispatch, const struct sh_motion_obj *obj,
-                       enum dir d, pl_tex flow_tex, pl_tex out_tex)
+motion_refine_4x4_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                       const struct stage *s)
 {
+    const enum dir d = s->dir;
     const struct motion_dir *dir = &obj->dir[d];
+    pl_tex flow_tex = s->input, out_tex = s->output;
     pl_tex prev_tex = pl_pyramid_base(dir->input);
     pl_tex next_tex = pl_pyramid_base(obj->dir[!d].input);
     pl_buf gain_buf = dir->gain;
@@ -1848,7 +1850,7 @@ static bool refine_pyramid_recreate(pl_gpu gpu, void *alloc,
 }
 
 // Refines `obj->dir[d].coarse` into the levels of `fine`, from the coarsest.
-static bool refine_flow(pl_dispatch dispatch, const struct sh_motion_obj *obj,
+static bool refine_flow(pl_dispatch dispatch, struct sh_motion_obj *obj,
                         enum dir d)
 {
     const pl_tex_pyramid *fine = &obj->dir[d].fine;
@@ -1856,10 +1858,11 @@ static bool refine_flow(pl_dispatch dispatch, const struct sh_motion_obj *obj,
     int size = obj->params.block_size_coarse;
     for (int i = fine->num - 1; i >= 0; i--) {
         size = refine_size(size);
+        const struct stage s = { .dir = d, .input = flow, .output = fine->elem[i] };
         bool ok;
         switch (size) {
         case 4:
-            ok = motion_refine_4x4_pass(dispatch, obj, d, flow, fine->elem[i]);
+            ok = motion_refine_4x4_pass(dispatch, obj, &s);
             break;
         case 1:
             ok = motion_refine_1x1_pass(dispatch, obj, d, flow, fine->elem[i]);
