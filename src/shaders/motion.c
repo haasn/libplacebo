@@ -2584,12 +2584,11 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
             if (!ok)
                 break;
         }
+    }
 
-        // NOTE: motion estimation that succeeds on the forward motion
-        // estimation call but fails on the backward motion estimation call
-        // may leave sh_motion_obj in an incomplete state. we assume that if
-        // the backward direction fails, the caller is not interested in the
-        // forward direction results.
+    for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
+        if (!(input->direction & (1 << d)))
+            continue;
 
         if (input->features & PL_MOTION_GLOBAL) {
             ok = estimate_global(input->dispatch, obj, d);
