@@ -1717,15 +1717,17 @@ motion_refine_4x4_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
-// Writes a vector for every pixel of `out_tex`, which has the dimensions of
-// `prev_tex`: the vector of the pixel's block in `flow_tex` (of `bs` pixels
+// Writes a vector for every pixel of `s->output`, which has the dimensions of
+// `prev_tex`: the vector of the pixel's block in `s->input` (of `bs` pixels
 // squared), or that of one of the 8 neighbouring blocks if it matches the 3x3
 // pixels around the pixel better by more than `MOTION_REFINE_1X1_MARGIN`.
 static bool
-motion_refine_1x1_pass(pl_dispatch dispatch, const struct sh_motion_obj *obj,
-                       enum dir d, pl_tex flow_tex, pl_tex out_tex)
+motion_refine_1x1_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                       const struct stage *s)
 {
+    const enum dir d = s->dir;
     const struct motion_dir *dir = &obj->dir[d];
+    pl_tex flow_tex = s->input, out_tex = s->output;
     pl_tex prev_tex = pl_pyramid_base(dir->input);
     pl_tex next_tex = pl_pyramid_base(obj->dir[!d].input);
     pl_buf gain_buf = dir->gain;
@@ -1865,7 +1867,7 @@ static bool refine_flow(pl_dispatch dispatch, struct sh_motion_obj *obj,
             ok = motion_refine_4x4_pass(dispatch, obj, &s);
             break;
         case 1:
-            ok = motion_refine_1x1_pass(dispatch, obj, d, flow, fine->elem[i]);
+            ok = motion_refine_1x1_pass(dispatch, obj, &s);
             break;
         }
         if (!ok)
