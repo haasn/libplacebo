@@ -2053,9 +2053,10 @@ static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size,
 // NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
 // `MOTION_GLOBAL_BINS-1`], the global motion is clamped.
 static bool motion_global_hist_pass(pl_dispatch dispatch,
-                                    const struct sh_motion_obj *obj, enum dir d)
+                                    struct sh_motion_obj *obj,
+                                    const struct stage *s)
 {
-    pl_tex flow_tex = pl_pyramid_base(obj->dir[d].coarse);
+    pl_tex flow_tex = s->input;
     pl_buf hist = obj->scratch.hist;
     const int grid_w = flow_tex->params.w, grid_h = flow_tex->params.h;
     const int dim = MOTION_GLOBAL_WORKGROUP_DIM;
@@ -2112,10 +2113,11 @@ static bool motion_global_hist_pass(pl_dispatch dispatch,
 // TODO: estimate a confidence. It is always 1 for now. One approach would be
 // using the proportion of bins in the histogram that are close to the median.
 static bool motion_global_median_pass(pl_dispatch dispatch,
-                                      const struct sh_motion_obj *obj,
-                                      enum dir d)
+                                      struct sh_motion_obj *obj,
+                                      const struct stage *s)
 {
-    pl_tex flow = pl_pyramid_base(obj->dir[d].coarse);
+    const enum dir d = s->dir;
+    pl_tex flow = s->input;
     pl_buf hist = obj->scratch.hist, out = obj->dir[d].global_flow;
     const int num = flow->params.w * flow->params.h;
     const size_t shmem = 2 * MOTION_GLOBAL_BINS * sizeof(uint32_t);
@@ -2171,14 +2173,6 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
         .shader        = &sh,
         .dispatch_size = { 1, 1, 1 },
     ));
-}
-
-// Estimates the global motion of `d` from its flow field.
-static bool estimate_global(pl_dispatch dispatch,
-                            const struct sh_motion_obj *obj, enum dir d)
-{
-    return motion_global_hist_pass(dispatch, obj, d) &&
-           motion_global_median_pass(dispatch, obj, d);
 }
 
 // Estimates the occlusion maps of both directions, from each other's fields.
@@ -2438,6 +2432,11 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             if (!global_buf_create(gpu, &obj->dir[d].global_flow,
                                    sizeof(struct global_buf_data), true))
                 goto error;
+
+            // From the blocks, even if the field is refined
+            pl_tex coarse = pl_pyramid_base(obj->dir[d].coarse);
+            add_stage(obj, d, 0, &coarse, motion_global_hist_pass, NULL);
+            add_stage(obj, d, 0, &coarse, motion_global_median_pass, NULL);
         }
     }
 
@@ -2525,17 +2524,6 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     for (int i = 0; ok && i < obj->stages.num; i++) {
         const struct stage *s = &obj->stages.elem[i];
         ok = s->pass(input->dispatch, obj, s);
-    }
-
-    for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
-        if (!(input->direction & (1 << d)))
-            continue;
-
-        if (input->features & PL_MOTION_GLOBAL) {
-            ok = estimate_global(input->dispatch, obj, d);
-            if (!ok)
-                break;
-        }
     }
 
     if (!ok)
