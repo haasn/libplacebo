@@ -279,10 +279,6 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // a mean squared error in 8 bit code values.
 #define MOTION_REFINE_1X1_MARGIN 1.0f
 
-// Side length, in pixels, of the squares that `motion_quality_pass` averages
-// the quality of the vectors over.
-#define MOTION_QUALITY_SUB 2
-
 // Mismatch between the 3x3 window around a pixel and where its vector leads,
 // relative to the texture of the window, from which the quality of the vector
 // starts to fall, and at which it is gone.
@@ -1945,14 +1941,12 @@ static bool motion_quality_pass(pl_dispatch dispatch,
 
     const int bs = obj->params.block_size_fine;
     const int w = prev_tex->params.w, h = prev_tex->params.h;
-    const int out_w = out_tex->params.w, out_h = out_tex->params.h;
-    const int sub = MOTION_QUALITY_SUB, win = sub + 2;
     const int grid_w = flow_tex->params.w, grid_h = flow_tex->params.h;
     const float noise = 9.0f * PL_SQUARE(MOTION_QUALITY_NOISE / 255.0f);
     const float outlier = 1.0f / PL_SQUARE(MOTION_QUALITY_OUTLIER);
 
     pl_shader sh = pass_begin(dispatch, 16, 16, 0,
-                              "motion vector quality (%dx%d)", out_w, out_h);
+                              "motion vector quality (%dx%d)", grid_w, grid_h);
     if (!sh)
         return false;
 
@@ -1960,10 +1954,10 @@ static bool motion_quality_pass(pl_dispatch dispatch,
     ident_t out = bind_img(sh, "quality_out", out_tex);
     ident_t prev = bind_tex(sh, "prev", prev_tex);
     ident_t next = bind_tex(sh, "next", next_tex);
-    ident_t load_block = sh_tex_load_block(sh, win, win, 0x1, prev,
+    ident_t load_block = sh_tex_load_block(sh, 3, 3, 0x1, prev,
                                            &prev_tex->params);
     ident_t block_ssd = sh_block_ssd(sh, 3, 3, 0, next, &next_tex->params);
-    ident_t load_vectors = sh_tex_load_block(sh, 4, 4, 0x3, flow,
+    ident_t load_vectors = sh_tex_load_block(sh, 3, 3, 0x3, flow,
                                              &flow_tex->params);
     ident_t median9 = sh_median(sh, 9, 0x3);
     ident_t gain = get_target_gain(sh, gain_buf);
@@ -1973,80 +1967,43 @@ static bool motion_quality_pass(pl_dispatch dispatch,
 #pragma GLSL /* motion_quality_pass */                                          \
     ivec2 size = ivec2(${const int: w}, ${const int: h});                       \
     ivec2 grid = ivec2(${const int: grid_w}, ${const int: grid_h});             \
-    ivec2 sq   = ivec2(gl_GlobalInvocationID.xy);                               \
-    if (all(lessThan(sq, ivec2(${const int: out_w}, ${const int: out_h})))) {   \
-        /* The pixels of the square, and those around it. */                    \
-        ivec2 org = sq * ${const int: sub};                                     \
-        float luma[${const int: win * win}];                                    \
-        $load_block(org - 1, luma);                                             \
+    ivec2 blk  = ivec2(gl_GlobalInvocationID.xy);                               \
+    if (all(lessThan(blk, grid))) {                                             \
+        ivec2 pos = min(blk * ${const int: bs} + ${const int: bs / 2}, size - 1);\
+        vec2 around[9];                                                         \
+        $load_vectors(blk - 1, around);                                         \
+        vec2 mv = around[4];                                                    \
+        float d = distance(mv, $median9(around));                               \
+        float q = exp(-d * d * ${const float: outlier});                        \
                                                                                 \
-        /* The vectors of the pixels of the square, which are at most 2x2,      \
-         * and those around them. */                                            \
-        ivec2 blk_org = org / ${const int: bs} - 1;                             \
-        vec2 flow[16];                                                          \
-        $load_vectors(blk_org, flow);                                           \
+        float px[9];                                                            \
+        $load_block(pos - 1, px);                                               \
+        float texture = ${const float: noise};                                  \
+        for (int j = 0; j < 9; j++)                                             \
+            texture += (px[j] - px[4]) * (px[j] - px[4]);                       \
+        float ssd = $block_ssd(px, vec2(pos - 1) + mv, $gain, 1e30);            \
                                                                                 \
-        float sum = 0.0, num = 0.0;                                             \
-        float ref_px[9], texture, ssd, d, q;                                    \
-        ivec2 pos, blk;                                                         \
-        vec2 mv, to, around[9];                                                 \
-        @for (y < sub) {                                                        \
-        @for (x < sub) {                                                        \
-            pos = org + ivec2(@x, @y);                                          \
-            if (all(lessThan(pos, size))) {                                     \
-                /* Spelled out for fields with a vector per pixel, to index     \
-                 * the array with constants. */                                 \
-                @if (bs == 1) {                                                 \
-                    blk = ivec2(@x + 1, @y + 1);                                \
-                @} else {                                                       \
-                    blk = pos / ${const int: bs} - blk_org;                     \
-                @}                                                              \
-                @for (j < 9) {                                                  \
-                    around[@j] = flow[(blk.y + @j / 3 - 1) * 4                  \
-                                      + blk.x + @j % 3 - 1];                    \
-                @}                                                              \
-                mv = around[4];                                                 \
-                d = distance(mv, $median9(around));                             \
-                q = exp(-d * d * ${const float: outlier});                      \
+        /* Where a vector leaves the frame there is nothing to match against. */\
+        vec2 to = vec2(pos) + 0.5 + mv;                                         \
+        if (all(greaterThanEqual(to, vec2(0.0))) &&                             \
+            all(lessThanEqual(to, vec2(size))))                                 \
+        {                                                                       \
+            q *= 1.0 - smoothstep(${const float: MOTION_QUALITY_COST_LO},       \
+                                  ${const float: MOTION_QUALITY_COST_HI},       \
+                                  sqrt(ssd / texture));                         \
+        }                                                                       \
                                                                                 \
-                texture = ${const float: noise};                                \
-                @for (j < 9) {                                                  \
-                    ref_px[@j] = luma[(@y + @j / 3) * ${const int: win}         \
-                                      + @x + @j % 3];                           \
-                    d = ref_px[@j] - luma[(@y + 1) * ${const int: win}          \
-                                          + @x + 1];                            \
-                    texture += d * d;                                           \
-                @}                                                              \
-                ssd = $block_ssd(ref_px, vec2(pos - 1) + mv, $gain, 1e30);      \
+        @if (occl_tex)                                                          \
+            q *= 1.0 - texelFetch($occl, blk, 0).x;                             \
                                                                                 \
-                /* Where a vector leaves the frame there is nothing to match    \
-                 * it against. */                                               \
-                to = vec2(pos) + 0.5 + mv;                                      \
-                if (all(greaterThanEqual(to, vec2(0.0))) &&                     \
-                    all(lessThanEqual(to, vec2(size))))                         \
-                {                                                               \
-                    q *= 1.0 - smoothstep(                                      \
-                        ${const float: MOTION_QUALITY_COST_LO},                 \
-                        ${const float: MOTION_QUALITY_COST_HI},                 \
-                        sqrt(ssd / texture));                                   \
-                }                                                               \
-                                                                                \
-                @if (occl_tex)                                                  \
-                    q *= 1.0 - texelFetch($occl, pos / ${const int: bs}, 0).x;  \
-                                                                                \
-                sum += q;                                                       \
-                num += 1.0;                                                     \
-            }                                                                   \
-        @}                                                                      \
-        @}                                                                      \
-        imageStore($out, sq, vec4(sum / num, 0.0, 0.0, 0.0));                   \
+        imageStore($out, blk, vec4(q, 0.0, 0.0, 0.0));                          \
     }
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
         .shader = &sh,
-        .width  = out_w,
-        .height = out_h,
+        .width  = grid_w,
+        .height = grid_h,
     ));
 }
 
@@ -2449,11 +2406,11 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
         }
 
-        const int qw = PL_DIV_UP(w, MOTION_QUALITY_SUB);
-        const int qh = PL_DIV_UP(h, MOTION_QUALITY_SUB);
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             if (!(direction & (1 << d)))
                 continue;
+            pl_tex flow = final_flow(&obj->dir[d]);
+            const int qw = flow->params.w, qh = flow->params.h;
             bool ok = pl_tex_recreate(gpu, &obj->dir[d].quality, pl_tex_params(
                 .w          = qw,
                 .h          = qh,
