@@ -2229,7 +2229,10 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                              raw[d].elem[i]);
             search->other = coarse[!d].elem[i];
             add_stage(obj, d, i, &flow[d], motion_smooth_pass, coarse[d].elem[i]);
-            if (i == levels - 1)
+        }
+
+        if (i == levels - 1) {
+            for (enum dir d = 0; d < NUM_DIRS; d++)
                 add_stage(obj, d, i, &flow[d], motion_gain_pass, NULL);
         }
     }
