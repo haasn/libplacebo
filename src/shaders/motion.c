@@ -1488,17 +1488,18 @@ error:
     return false;
 }
 
-// Replace every block's motion vector with one derived from the surrounding 3x3
-// neighbourhood of blocks, to suppress vectors that the search got wrong.
-static bool motion_smooth_pass(pl_dispatch dispatch,
-                               const struct sh_motion_obj *obj, enum dir d,
-                               int level)
+// Replace every block's motion vector of `s->input` with one derived from the
+// surrounding 3x3 neighbourhood of blocks, to suppress vectors that the search
+// got wrong, into `s->output`.
+static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                               const struct stage *s)
 {
+    const enum dir d = s->dir;
+    const int level = s->level;
     const struct motion_dir *dir = &obj->dir[d];
     pl_tex prev_tex = dir->input.elem[level];
     pl_tex next_tex = obj->dir[!d].input.elem[level];
-    pl_tex flow_tex = dir->raw.elem[level];
-    pl_tex out_tex = dir->coarse.elem[level];
+    pl_tex flow_tex = s->input, out_tex = s->output;
     pl_buf gain_buf = out_tex == pl_pyramid_tip(dir->coarse) ? NULL : dir->gain;
 
     const int bs = obj->params.block_size_coarse;
@@ -2551,8 +2552,14 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
                 .input  = i == levels - 1 ? NULL : dir->coarse.elem[i + 1],
                 .output = dir->raw.elem[i],
             };
+            const struct stage smooth = {
+                .dir    = d,
+                .level  = i,
+                .input  = dir->raw.elem[i],
+                .output = dir->coarse.elem[i],
+            };
             ok = motion_search_pass(input->dispatch, obj, &search) &&
-                 motion_smooth_pass(input->dispatch, obj, d, i);
+                 motion_smooth_pass(input->dispatch, obj, &smooth);
             if (ok && i == levels - 1 && i > 0)
                 ok = motion_gain_pass(input->dispatch, obj, d);
         }
