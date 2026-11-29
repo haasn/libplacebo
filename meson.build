@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '403': 'remove PL_MOTION_QUALITY/OCCLUSION, merge pl_motion_get_quality/occlusion into pl_motion_get_flow',
       '402': 'add pl_frame.acquire_overlays',
       '401': 'add PL_MOTION_OCCLUSION, pl_motion_get_occlusion and PL_FRAME_INTERP_OCCLUSION',
       '400': 'add pl_tone_map_constants.spline_shoulder',

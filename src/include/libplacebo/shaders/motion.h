@@ -37,8 +37,6 @@ enum pl_motion_direction {
 // flow vectors themselves.
 enum pl_motion_feature {
     PL_MOTION_GLOBAL    = 1 << 0,   // pl_motion_get_global()
-    PL_MOTION_QUALITY   = 1 << 1,   // pl_motion_get_quality()
-    PL_MOTION_OCCLUSION = 1 << 2,   // pl_motion_get_occlusion()
 };
 
 // Tunable parameters. Kept separate from the per-call inputs so that callers
@@ -141,12 +139,19 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 // texture is owned by the state object and must not be modified by the caller,
 // nor used after another `pl_motion_estimate` or `pl_motion_reset` call.
 //
-// This returns a float-valued texture such that `vec2(mv.x, mv.y)` is the
-// displacement in pixels from the earlier frame to the later frame. (Or
-// from the later frame to the earlier frame, for PL_MOTION_BACKWARD)
+// This is a four component float texture, with the following layout:
 //
-// In other words, if the field holds `d` at position `p`, then the content
-// at source frame location `p` corresponds to `p + d` in the target frame.
+//   .xy  The displacement `vec2(mv.x, mv.y)` in pixels from the earlier frame
+//        to the later frame (or from the later frame to the earlier frame, for
+//        PL_MOTION_BACKWARD). In other words, if the field holds `d` at
+//        position `p`, the content at source frame location `p` corresponds
+//        to `p + d` in the target frame.
+//
+//   .z   The quality of the vector, from 1.0 for high quality to 0.0 for low
+//        quality vectors. Occluded vectors also have a lowered quality.
+//
+//   .w   How likely the source content of the vector is to be visible in the
+//        target frame, from 1.0 for visible to 0.0 for occluded content.
 //
 // This texture may have a size that differs from the inputs themselves.
 // However, the granularity is guaranteed to lie somewhere in the range
@@ -154,29 +159,6 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 // dimensions and format.
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
-
-// Returns the quality of the flow field of a single direction, or NULL. The
-// returned texture is owned by the state object.
-//
-// This is a single component UNORM texture in the range [0, 1], with a value
-// of 1.0 corresponding to high quality and 0.0 meaning low quality vectors.
-// With PL_MOTION_OCCLUSION, occluded vectors have a lowered quality.
-//
-// See pl_motion_get_flow(), PL_MOTION_QUALITY.
-PL_API pl_tex pl_motion_get_quality(pl_shader_obj state,
-                                    enum pl_motion_direction dir);
-
-// Returns the occlusion estimate of a single direction, or NULL. The
-// returned texture is owned by the state object, and has the same dimensions
-// as the flow field.
-//
-// This is a single component UNORM texture estimating how likely the source
-// content of each vector is to be occluded in the target frame, from 0.0 for
-// visible to 1.0 for occluded content.
-//
-// See pl_motion_get_flow(), PL_MOTION_OCCLUSION.
-PL_API pl_tex pl_motion_get_occlusion(pl_shader_obj state,
-                                      enum pl_motion_direction dir);
 
 // Returns the buffer holding the global motion vector, or NULL. The returned
 // buffer is owned by the state object.

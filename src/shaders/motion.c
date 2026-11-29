@@ -91,7 +91,7 @@ struct sh_motion_obj {
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
-        pl_tex output;         // flow field with quality and visibility, or NULL
+        pl_tex output;         // flow field with quality and visibility
         pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
 
@@ -614,31 +614,7 @@ pl_tex pl_motion_get_flow(pl_shader_obj state, enum pl_motion_direction dir)
     if (!obj || d < 0 || !obj->valid || !(obj->direction & dir))
         return NULL;
 
-    return final_flow(&obj->dir[d]);
-}
-
-pl_tex pl_motion_get_quality(pl_shader_obj state, enum pl_motion_direction dir)
-{
-    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
-                                              struct sh_motion_obj);
-    const int d = dir_index(dir);
-    if (!obj || d < 0 || !(obj->features & PL_MOTION_QUALITY) ||
-        !obj->valid || !(obj->direction & dir))
-        return NULL;
-
-    return obj->dir[d].quality;
-}
-
-pl_tex pl_motion_get_occlusion(pl_shader_obj state, enum pl_motion_direction dir)
-{
-    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
-                                              struct sh_motion_obj);
-    const int d = dir_index(dir);
-    if (!obj || d < 0 || !(obj->features & PL_MOTION_OCCLUSION) ||
-        !obj->valid || !(obj->direction & dir))
-        return NULL;
-
-    return obj->dir[d].occlusion;
+    return obj->dir[d].output;
 }
 
 ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
@@ -2356,7 +2332,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
     }
 
-    if (features & PL_MOTION_OCCLUSION) {
+    {
         pl_fmt ofmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
                                   PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
         if (!ofmt) {
@@ -2387,7 +2363,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         }
     }
 
-    if (features & PL_MOTION_QUALITY) {
+    {
         pl_fmt qfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
                                   PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
         if (!qfmt) {
@@ -2418,7 +2394,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         }
     }
 
-    if ((features & PL_MOTION_QUALITY) && (features & PL_MOTION_OCCLUSION)) {
+    {
         pl_fmt out_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
                                      PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
         if (!out_fmt) {
@@ -2687,15 +2663,6 @@ static bool frame_interp_visualize(pl_shader sh,
         return false;
     }
 
-    pl_tex quality_tex = pl_motion_get_quality(*input->state,
-                                               PL_MOTION_FORWARD);
-    if (!quality_tex) {
-        PL_ERR(sh, "pl_shader_frame_interp: no flow quality available!");
-        return false;
-    }
-
-    ident_t quality = bind_tex_linear(sh, "motion_quality", quality_tex, NULL,
-                                      NULL);
     ident_t pos, frame = sh_bind(sh, input->a.tex, PL_TEX_ADDRESS_CLAMP,
                                  PL_TEX_SAMPLE_NEAREST, "frame", NULL, &pos,
                                  NULL);
@@ -2723,7 +2690,8 @@ static bool frame_interp_visualize(pl_shader sh,
     const vec3 R = vec3(1.0, 0.0, 0.0), Y = vec3(1.0, 1.0, 0.0),                \
                G = vec3(0.0, 1.0, 0.0), C = vec3(0.0, 1.0, 1.0),                \
                B = vec3(0.0, 0.0, 1.0), M = vec3(1.0, 0.0, 1.0);                \
-    vec2 uv = textureLod($flow, $pos, 0.0).xy;                                  \
+    vec3 uvq = textureLod($flow, $pos, 0.0).xyz;                                \
+    vec2 uv = uvq.xy;                                                           \
     float rad = length(uv);                                                     \
     vec3 col = vec3(1.0);                                                       \
     if (rad > 0.0) {                                                            \
@@ -2737,7 +2705,7 @@ static bool frame_interp_visualize(pl_shader sh,
         col = vec3(1.0) - rad / (rad + 4.0) * (vec3(1.0) - col);                \
     }                                                                           \
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));                        \
-    col = mix(vec3(luma), col, textureLod($quality, $pos, 0.0).x);              \
+    col = mix(vec3(luma), col, uvq.z);                                          \
     color = vec4(col, 1.0);
     // clang-format on
 
@@ -2759,20 +2727,22 @@ static bool frame_interp_visualize(pl_shader sh,
 // both are 0.0
 static bool frame_interp_map(pl_shader sh,
                              const struct pl_frame_interp_input *input,
-                             const pl_tex maps[NUM_DIRS], const char *name,
+                             const int comp, const char *name,
                              const struct pl_color_space *out_color)
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
     if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
         return false;
 
-    if (!maps[FWD] || !maps[BWD]) {
+    pl_tex fwd_tex = pl_motion_get_flow(*input->state, PL_MOTION_FORWARD);
+    pl_tex bwd_tex = pl_motion_get_flow(*input->state, PL_MOTION_BACKWARD);
+    if (!fwd_tex || !bwd_tex) {
         PL_ERR(sh, "pl_shader_frame_interp: no %s available!", name);
         return false;
     }
 
-    ident_t pos, fwd = bind_tex_linear(sh, "map_fwd", maps[FWD], &pos, NULL);
-    ident_t      bwd = bind_tex_linear(sh, "map_bwd", maps[BWD], NULL, NULL);
+    ident_t pos, fwd = bind_tex_linear(sh, "map_fwd", fwd_tex, &pos, NULL);
+    ident_t      bwd = bind_tex_linear(sh, "map_bwd", bwd_tex, NULL, NULL);
     if (!fwd || !bwd)
         return false;
 
@@ -2780,8 +2750,8 @@ static bool frame_interp_map(pl_shader sh,
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (visualize map) */                       \
-    float f = 1.0 - textureLod($fwd, $pos, 0.0).x;                              \
-    float b = 1.0 - textureLod($bwd, $pos, 0.0).x;                              \
+    float f = 1.0 - textureLod($fwd, $pos, 0.0)[${const int: comp}];            \
+    float b = 1.0 - textureLod($bwd, $pos, 0.0)[${const int: comp}];            \
     vec4 color = vec4(f * vec3(1.0, 0.0, 0.5) + b * vec3(0.0, 1.0, 0.5), 1.0);
     // clang-format on
 
@@ -2812,15 +2782,10 @@ bool pl_shader_frame_interp(pl_shader sh,
         break;
     case PL_FRAME_INTERP_VISUALIZE:
         me_dir = PL_MOTION_FORWARD;
-        me_features = PL_MOTION_QUALITY;
         break;
     case PL_FRAME_INTERP_QUALITY:
-        me_dir = PL_MOTION_BOTH;
-        me_features = PL_MOTION_QUALITY;
-        break;
     case PL_FRAME_INTERP_OCCLUSION:
         me_dir = PL_MOTION_BOTH;
-        me_features = PL_MOTION_OCCLUSION;
         break;
     case PL_FRAME_INTERP_ALGO_COUNT:
     default:
@@ -2852,18 +2817,10 @@ bool pl_shader_frame_interp(pl_shader sh,
         return frame_interp_global(sh, input, &out_color);
     case PL_FRAME_INTERP_VISUALIZE:
         return frame_interp_visualize(sh, input, &out_color);
-    case PL_FRAME_INTERP_QUALITY:;
-        const pl_tex quality[NUM_DIRS] = {
-            pl_motion_get_quality(*input->state, PL_MOTION_FORWARD),
-            pl_motion_get_quality(*input->state, PL_MOTION_BACKWARD),
-        };
-        return frame_interp_map(sh, input, quality, "flow quality", &out_color);
-    case PL_FRAME_INTERP_OCCLUSION:;
-        const pl_tex occl[NUM_DIRS] = {
-            pl_motion_get_occlusion(*input->state, PL_MOTION_FORWARD),
-            pl_motion_get_occlusion(*input->state, PL_MOTION_BACKWARD),
-        };
-        return frame_interp_map(sh, input, occl, "occlusion", &out_color);
+    case PL_FRAME_INTERP_QUALITY:
+        return frame_interp_map(sh, input, 2, "flow quality", &out_color);
+    case PL_FRAME_INTERP_OCCLUSION:
+        return frame_interp_map(sh, input, 3, "occlusion", &out_color);
     case PL_FRAME_INTERP_ALGO_COUNT:
         break;
     }
