@@ -914,20 +914,21 @@ static ident_t get_target_gain(pl_shader sh, pl_buf gain_buf)
 // fade, into the buffer `gain_buf`: the factor that brings `next_tex` to the
 // brightness of `prev_tex`. It is the ratio of the mean luma of the blocks of
 // `prev_tex` to that of the blocks in `next_tex` that their vectors in
-// `flow_tex` lead to.
+// `s->input` lead to.
 //
 // Comparing the content that the vectors matched, instead of the means of the
 // frames, keeps content that moves into or out of the frame from counting as
 // a change in brightness. For the same reason, blocks whose vectors leave the
 // frame are skipped, and the others are weighted by how well their textures
 // match once their means are removed.
-static bool motion_gain_pass(pl_dispatch dispatch,
-                             const struct sh_motion_obj *obj, enum dir d)
+static bool motion_gain_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                             const struct stage *s)
 {
+    const enum dir d = s->dir;
     const struct motion_dir *dir = &obj->dir[d];
     pl_tex prev_tex = pl_pyramid_tip(dir->input);
     pl_tex next_tex = pl_pyramid_tip(obj->dir[!d].input);
-    pl_tex flow_tex = pl_pyramid_tip(dir->coarse);
+    pl_tex flow_tex = s->input;
     pl_buf gain_buf = dir->gain;
 
     const int bs = obj->params.block_size_coarse;
@@ -2560,8 +2561,13 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
             };
             ok = motion_search_pass(input->dispatch, obj, &search) &&
                  motion_smooth_pass(input->dispatch, obj, &smooth);
+            const struct stage gain = {
+                .dir   = d,
+                .level = i,
+                .input = dir->coarse.elem[i],
+            };
             if (ok && i == levels - 1 && i > 0)
-                ok = motion_gain_pass(input->dispatch, obj, d);
+                ok = motion_gain_pass(input->dispatch, obj, &gain);
         }
 
         if (!ok)
