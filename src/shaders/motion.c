@@ -1840,12 +1840,14 @@ static bool refine_pyramid_recreate(pl_gpu gpu, void *alloc,
 
 // Generates the occlusion map from both directions of the flow map
 static bool motion_occlusion_pass(pl_dispatch dispatch,
-                                  const struct sh_motion_obj *obj, enum dir d)
+                                  struct sh_motion_obj *obj,
+                                  const struct stage *s)
 {
+    const enum dir d = s->dir;
     const struct motion_dir *dir = &obj->dir[d], *dir_inv = &obj->dir[!d];
     pl_tex prev_tex = pl_pyramid_base(dir->input);
-    pl_tex flow_tex = final_flow(dir), flow_inv_tex = final_flow(dir_inv);
-    pl_tex out_tex  = dir->occlusion;
+    pl_tex flow_tex = s->input, flow_inv_tex = final_flow(dir_inv);
+    pl_tex out_tex  = s->output;
 
     const int bs = obj->params.block_size_fine;
     const int w = prev_tex->params.w, h = prev_tex->params.h;
@@ -1916,14 +1918,15 @@ static bool motion_occlusion_pass(pl_dispatch dispatch,
 //
 // A mismatch means less the more texture the window has, so it is taken
 // relative to that.
-static bool motion_quality_pass(pl_dispatch dispatch,
-                                const struct sh_motion_obj *obj, enum dir d)
+static bool motion_quality_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                                const struct stage *s)
 {
+    const enum dir d = s->dir;
     const struct motion_dir *dir = &obj->dir[d];
     pl_tex prev_tex = pl_pyramid_base(dir->input);
     pl_tex next_tex = pl_pyramid_base(obj->dir[!d].input);
-    pl_tex flow_tex = final_flow(dir);
-    pl_tex out_tex = dir->quality;
+    pl_tex flow_tex = s->input;
+    pl_tex out_tex = s->output;
     pl_tex occl_tex = dir->occlusion;
     pl_buf gain_buf = dir->gain;
 
@@ -2163,36 +2166,6 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     ));
 }
 
-// Estimates the occlusion maps of every direction in `obj->direction`, from
-// the fields of both directions.
-static bool estimate_occlusion(pl_dispatch dispatch,
-                               const struct sh_motion_obj *obj)
-{
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->direction & (1 << d)))
-            continue;
-        if (!motion_occlusion_pass(dispatch, obj, d))
-            return false;
-    }
-
-    return true;
-}
-
-// Estimates the quality of the vectors of every direction in
-// `obj->direction`, from the luma of the frames they were estimated between.
-static bool estimate_quality(pl_dispatch dispatch,
-                             const struct sh_motion_obj *obj)
-{
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(obj->direction & (1 << d)))
-            continue;
-        if (!motion_quality_pass(dispatch, obj, d))
-            return false;
-    }
-
-    return true;
-}
-
 // Appends a stage running `pass` to `obj->stages`, that reads `*field` and
 // leaves `output` for the next one there.
 static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
@@ -2372,6 +2345,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                             "occlusion map!", ow, oh);
                 goto error;
             }
+
+            add_stage(obj, d, 0, &flow, motion_occlusion_pass, obj->dir[d].occlusion);
         }
     }
 
@@ -2401,6 +2376,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                             "texture!", qw, qh);
                 goto error;
             }
+
+            add_stage(obj, d, 0, &flow, motion_quality_pass, obj->dir[d].quality);
         }
     }
 
@@ -2510,16 +2487,6 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
 
     if (!ok)
         goto error;
-
-    if (input->features & PL_MOTION_OCCLUSION) {
-        if (!estimate_occlusion(input->dispatch, obj))
-            goto error;
-    }
-
-    if (input->features & PL_MOTION_QUALITY) {
-        if (!estimate_quality(input->dispatch, obj))
-            goto error;
-    }
 
 
     // Reuse frame `b`'s luma pyramid as the next frame `a`, and `a`'s buffers
