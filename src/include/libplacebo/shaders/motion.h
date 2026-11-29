@@ -215,11 +215,12 @@ enum pl_frame_interp_algo {
     // flow quality as saturation.
     PL_FRAME_INTERP_VISUALIZE,
 
-    // Visualize the flow quality field as a grayscale image.
+    // Visualize the flow quality of the forward and backward fields, in
+    // magenta and cyan respectively.
     PL_FRAME_INTERP_QUALITY,
 
-    // Visualize the forward occlusion map as a grayscale image, with occluded
-    // content in white.
+    // Visualize the occlusion maps of the forward and backward fields, in
+    // magenta and cyan respectively.
     PL_FRAME_INTERP_OCCLUSION,
 
     PL_FRAME_INTERP_ALGO_COUNT,

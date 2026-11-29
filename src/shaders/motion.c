@@ -2751,31 +2751,35 @@ static bool frame_interp_visualize(pl_shader sh,
     return true;
 }
 
-// Draws a grayscale map
+// Draws the (inverted) flow quality maps of both directions: the forward one
+// in magenta and the backward one in cyan, so that they add up to white where
+// both are 0.0
 static bool frame_interp_map(pl_shader sh,
                              const struct pl_frame_interp_input *input,
-                             pl_tex map_tex, const char *name,
+                             const pl_tex maps[NUM_DIRS], const char *name,
                              const struct pl_color_space *out_color)
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
     if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
         return false;
 
-    if (!map_tex) {
+    if (!maps[FWD] || !maps[BWD]) {
         PL_ERR(sh, "pl_shader_frame_interp: no %s available!", name);
         return false;
     }
 
-    ident_t pos, map = bind_tex_linear(sh, "motion_map", map_tex, &pos, NULL);
-    if (!map)
+    ident_t pos, fwd = bind_tex_linear(sh, "map_fwd", maps[FWD], &pos, NULL);
+    ident_t      bwd = bind_tex_linear(sh, "map_bwd", maps[BWD], NULL, NULL);
+    if (!fwd || !bwd)
         return false;
 
     sh_describef(sh, "frame interpolation (visualize %s)", name);
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (visualize map) */                       \
-    float v = textureLod($map, $pos, 0.0).x;                                    \
-    vec4 color = vec4(vec3(v), 1.0);
+    float f = 1.0 - textureLod($fwd, $pos, 0.0).x;                              \
+    float b = 1.0 - textureLod($bwd, $pos, 0.0).x;                              \
+    vec4 color = vec4(f * vec3(1.0, 0.0, 0.5) + b * vec3(0.0, 1.0, 0.5), 1.0);
     // clang-format on
 
     struct pl_color_space csp = pl_color_space_srgb;
@@ -2804,8 +2808,11 @@ bool pl_shader_frame_interp(pl_shader sh,
         me_params.block_size_fine = me_params.block_size_coarse;
         break;
     case PL_FRAME_INTERP_VISUALIZE:
-    case PL_FRAME_INTERP_QUALITY:
         me_dir = PL_MOTION_FORWARD;
+        me_features = PL_MOTION_QUALITY;
+        break;
+    case PL_FRAME_INTERP_QUALITY:
+        me_dir = PL_MOTION_BOTH;
         me_features = PL_MOTION_QUALITY;
         break;
     case PL_FRAME_INTERP_OCCLUSION:
@@ -2843,10 +2850,16 @@ bool pl_shader_frame_interp(pl_shader sh,
     case PL_FRAME_INTERP_VISUALIZE:
         return frame_interp_visualize(sh, input, &out_color);
     case PL_FRAME_INTERP_QUALITY:;
-        pl_tex quality = pl_motion_get_quality(*input->state, PL_MOTION_FORWARD);
+        const pl_tex quality[NUM_DIRS] = {
+            pl_motion_get_quality(*input->state, PL_MOTION_FORWARD),
+            pl_motion_get_quality(*input->state, PL_MOTION_BACKWARD),
+        };
         return frame_interp_map(sh, input, quality, "flow quality", &out_color);
     case PL_FRAME_INTERP_OCCLUSION:;
-        pl_tex occl = pl_motion_get_occlusion(*input->state, PL_MOTION_FORWARD);
+        const pl_tex occl[NUM_DIRS] = {
+            pl_motion_get_occlusion(*input->state, PL_MOTION_FORWARD),
+            pl_motion_get_occlusion(*input->state, PL_MOTION_BACKWARD),
+        };
         return frame_interp_map(sh, input, occl, "occlusion", &out_color);
     case PL_FRAME_INTERP_ALGO_COUNT:
         break;
