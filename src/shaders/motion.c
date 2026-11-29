@@ -51,12 +51,19 @@ static int dir_index(enum pl_motion_direction dir)
     }
 }
 
+struct sh_motion_obj;
+struct stage;
+
+typedef bool (*stage_fn)(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                         const struct stage *s);
+
 // One pass of the estimation
 struct stage {
+    stage_fn pass; // dispatches it
     enum dir dir;  // direction it estimates
     int level;     // level of the luma pyramids it works on
     pl_tex input;  // field it reads, or NULL
-    pl_tex output; // field it writes
+    pl_tex output; // field it writes, or NULL
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -86,6 +93,9 @@ struct sh_motion_obj {
         pl_tex quality;        // flow quality estimate, or NULL
         pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
+
+    // Passes of the estimation, in the order they run
+    PL_ARRAY(struct stage) stages;
 
     // --- Temporary buffers used only within a motion estimation call
     struct {
@@ -2272,6 +2282,23 @@ static bool estimate_quality(pl_dispatch dispatch,
     return true;
 }
 
+// Appends a stage running `pass` to `obj->stages`, that reads `*field` and
+// leaves `output` for the next one there.
+static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
+                      pl_tex *field, stage_fn pass, pl_tex output)
+{
+    PL_ARRAY_APPEND(obj, obj->stages, (struct stage) {
+        .pass   = pass,
+        .dir    = d,
+        .level  = level,
+        .input  = *field,
+        .output = output,
+    });
+
+    if (output)
+        *field = output;
+}
+
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int levels,
                                 const struct pl_tex_params *flow_params)
@@ -2282,6 +2309,23 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
         if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].raw,    levels, flow_params) ||
             !pl_pyramid_recreate(gpu, obj, &obj->dir[d].coarse, levels, flow_params))
             return false;
+    }
+
+    // Both directions level by level, the forward one first: the temporal
+    // prior of the backward search reads the smoothed forward field of the
+    // same level. Each level is seeded by the smoothed field above it.
+    pl_tex flow[NUM_DIRS] = {0};
+    for (int i = levels - 1; i >= 0; i--) {
+        for (enum dir d = 0; d < NUM_DIRS; d++) {
+            if (!(obj->direction & (1 << d)))
+                continue;
+
+            const struct motion_dir *dir = &obj->dir[d];
+            add_stage(obj, d, i, &flow[d], motion_search_pass, dir->raw.elem[i]);
+            add_stage(obj, d, i, &flow[d], motion_smooth_pass, dir->coarse.elem[i]);
+            if (i == levels - 1 && i > 0) // only needed for subsequent levels
+                add_stage(obj, d, i, &flow[d], motion_gain_pass, NULL);
+        }
     }
 
     return true;
@@ -2518,9 +2562,6 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     obj->sig_prev = input->a.sig;
     obj->sig_next = input->b.sig;
 
-    const int levels = obj->dir[FWD].input.num;
-    pl_assert(obj->dir[BWD].input.num == levels);
-
     // Upon cold start or after reset, build the image pyramid for frame `a`,
     // use cached pyramid otherwise.
     if (!obj->skip_input) {
@@ -2544,39 +2585,10 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     if (!pl_pyramid_build(gpu, input->dispatch, &obj->dir[BWD].input))
         goto error;
 
-    // Both directions level by level, the forward one first: the temporal
-    // prior of the backward search reads the smoothed forward field of the
-    // same level
     bool ok = true;
-    for (int i = levels - 1; ok && i >= 0; i--) {
-        for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
-            if (!(input->direction & (1 << d)))
-                continue;
-
-            const struct motion_dir *dir = &obj->dir[d];
-            const struct stage search = {
-                .dir    = d,
-                .level  = i,
-                // Seed all levels but the coarsest from the smoothed parent
-                .input  = i == levels - 1 ? NULL : dir->coarse.elem[i + 1],
-                .output = dir->raw.elem[i],
-            };
-            const struct stage smooth = {
-                .dir    = d,
-                .level  = i,
-                .input  = dir->raw.elem[i],
-                .output = dir->coarse.elem[i],
-            };
-            ok = motion_search_pass(input->dispatch, obj, &search) &&
-                 motion_smooth_pass(input->dispatch, obj, &smooth);
-            const struct stage gain = {
-                .dir   = d,
-                .level = i,
-                .input = dir->coarse.elem[i],
-            };
-            if (ok && i == levels - 1 && i > 0)
-                ok = motion_gain_pass(input->dispatch, obj, &gain);
-        }
+    for (int i = 0; ok && i < obj->stages.num; i++) {
+        const struct stage *s = &obj->stages.elem[i];
+        ok = s->pass(input->dispatch, obj, s);
     }
 
     for (enum dir d = 0; ok && d < NUM_DIRS; d++) {
