@@ -70,6 +70,8 @@ struct stage {
     pl_tex parent;     // checked field that `input` was refined from, or NULL
     pl_tex filled_in;  // how much of each vector of `parent` was filled in
     pl_tex filled_out; // the same for `output`, or NULL if nothing reads it
+    int block_size;    // pixels of `level` per vector of `input`
+    int parent_size;   // the same for `parent`
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -1782,9 +1784,14 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
 {
     pl_tex frame = obj->dir[s->dir].input.elem[s->level];
     const int w = frame->params.w, h = frame->params.h;
-    const int bs = obj->params.block_size_coarse;
+    const int bs = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
+
+    // The coarse fields are refined from the level above, the others from
+    // the same level. `blocks` of them make up a block of the parent.
+    const int ratio = bs == obj->params.block_size_coarse ? 2 : 1;
+    const int blocks = s->parent_size / bs;
     const bool has_filled = s->filled_out != NULL;
     const int pw = has_parent ? s->parent->params.w : 1;
     const int ph = has_parent ? s->parent->params.h : 1;
@@ -1844,7 +1851,7 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
             /* Filled in vectors agree with the other direction, which is    */ \
             /* filled in from the same content, whether right or not.        */ \
             ivec2 pgrid = ivec2(${const int: pw}, ${const int: ph});            \
-            ivec2 pblk = min(blk / 2, pgrid - 1);                               \
+            ivec2 pblk = min(blk / ${const int: blocks}, pgrid - 1);            \
             filled = texelFetch($filled_in, pblk, 0).x;                         \
             conf = mix(conf, min(conf, texelFetch($parent, pblk, 0).z), filled);\
                                                                                 \
@@ -1869,7 +1876,8 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                 float fr = wp / (vis + wp);                                     \
                 conf = mix(conf, min(conf, best.z), fr);                        \
                 filled = max(filled, fr);                                       \
-                mv = (vis * mv + wp * 2.0 * best.xy) / (vis + wp);              \
+                mv = (vis * mv + wp * ${const float: (float) ratio} * best.xy)  \
+                   / (vis + wp);                                                \
                 vis = (vis * vis + wp * best_vis) / (vis + wp);                 \
             }                                                                   \
         @}                                                                      \
@@ -2332,11 +2340,13 @@ static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
 // Appends the round trip checks of the latest field of each direction in
 // `field` against that of the other one, into `output[d]`. `parent[d]` is the
 // checked field they were refined from, and `filled[d]` how much of each of its
-// vectors was filled in. With `last`, nothing is refined from the output.
+// vectors was filled in. `bs` and `pbs` are the pixels of `level` per vector
+// of the fields and of their parents. With `last`, nothing is refined from the
+// output.
 static bool add_checks(pl_gpu gpu, struct sh_motion_obj *obj, int level,
-                       pl_tex field[NUM_DIRS], const pl_tex parent[NUM_DIRS],
-                       pl_tex filled[NUM_DIRS], const pl_tex output[NUM_DIRS],
-                       bool last)
+                       int bs, int pbs, pl_tex field[NUM_DIRS],
+                       const pl_tex parent[NUM_DIRS], pl_tex filled[NUM_DIRS],
+                       const pl_tex output[NUM_DIRS], bool last)
 {
     const pl_tex unchecked[NUM_DIRS] = { field[FWD], field[BWD] };
     for (enum dir d = 0; d < NUM_DIRS; d++) {
@@ -2358,6 +2368,8 @@ static bool add_checks(pl_gpu gpu, struct sh_motion_obj *obj, int level,
             .parent     = parent[d],
             .filled_in  = parent[d] ? filled[d] : NULL,
             .filled_out = filled_out,
+            .block_size = bs,
+            .parent_size = pbs,
         });
 
         field[d] = output[d];
@@ -2399,7 +2411,8 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
             add_stage(obj, d, i, &flow[d], motion_smooth_pass, smoothed[d].elem[i]);
         }
 
-        if (!add_checks(gpu, obj, i, flow, parent, filled, checked, i == 0 && !refined))
+        if (!add_checks(gpu, obj, i, bs, 2 * bs, flow, parent, filled, checked,
+                        i == 0 && !refined))
             return false;
 
         if (i == levels - 1) {
@@ -2412,21 +2425,31 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 }
 
 static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, pl_tex flow[NUM_DIRS])
+                                int w, int h, pl_tex flow[NUM_DIRS],
+                                pl_tex filled[NUM_DIRS])
 {
     int refine[MOTION_MAX_REFINE_PASSES];
     const int num = refine_plan(&obj->params, refine);
 
-    // Interleave directions, starting with the coarsest
+    // Interleave directions, starting with the coarsest, and check each level
+    // before the next one is refined from it
     for (int i = num - 1; i >= 0; i--) {
         stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
         const int fw = PL_DIV_UP(w, refine[i]), fh = PL_DIV_UP(h, refine[i]);
+        pl_tex refined[NUM_DIRS], fine[NUM_DIRS];
         for (enum dir d = 0; d < NUM_DIRS; d++) {
-            pl_tex fine = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 2, 16);
-            if (!fine)
+            refined[d] = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 2, 16);
+            fine[d] = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
+            if (!refined[d] || !fine[d])
                 return false;
-            add_stage(obj, d, 0, &flow[d], pass, fine);
         }
+
+        const pl_tex parent[NUM_DIRS] = { flow[FWD], flow[BWD] };
+        for (enum dir d = 0; d < NUM_DIRS; d++)
+            add_stage(obj, d, 0, &flow[d], pass, refined[d]);
+        const int pbs = i == num - 1 ? obj->params.block_size_coarse : refine[i + 1];
+        if (!add_checks(gpu, obj, 0, refine[i], pbs, flow, parent, filled, fine, i == 0))
+            return false;
     }
 
     return true;
@@ -2478,7 +2501,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
-    if (!motion_setup_refine(gpu, obj, w, h, field))
+    if (!motion_setup_refine(gpu, obj, w, h, field, filled))
         goto error;
 
     // Every level below the top one, and the passes after the search,
