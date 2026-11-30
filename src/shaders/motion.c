@@ -116,13 +116,6 @@ struct sh_motion_obj {
     pl_shader_obj cand_lut[2];
 };
 
-// The final flow field of `dir`, at the finest resolution it was refined to.
-static pl_tex final_flow(const struct motion_dir *dir)
-{
-    return dir->fine.num ? pl_pyramid_base(dir->fine)
-                         : pl_pyramid_base(dir->coarse);
-}
-
 // Binds `tex` for use with `texelFetch`.
 static ident_t bind_tex(pl_shader sh, const char *name, pl_tex tex)
 {
@@ -1824,9 +1817,9 @@ static bool motion_occlusion_pass(pl_dispatch dispatch,
                                   const struct stage *s)
 {
     const enum dir d = s->dir;
-    const struct motion_dir *dir = &obj->dir[d], *dir_inv = &obj->dir[!d];
+    const struct motion_dir *dir = &obj->dir[d];
     pl_tex prev_tex = pl_pyramid_base(dir->input);
-    pl_tex flow_tex = s->input, flow_inv_tex = final_flow(dir_inv);
+    pl_tex flow_tex = s->input, flow_inv_tex = s->other;
     pl_tex out_tex  = s->output;
 
     const int bs = obj->params.block_size_fine;
@@ -2355,6 +2348,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_search(gpu, obj, levels, flow_params, field))
         goto error;
 
+    const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
     if (!motion_setup_refine(gpu, obj, w, h, mv_fmt, field))
         goto error;
 
@@ -2381,19 +2375,19 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(direction & (1 << d)))
             continue;
-        pl_tex flow = final_flow(&obj->dir[d]);
+        pl_tex flow = field[d];
         const int fw = flow->params.w, fh = flow->params.h;
         struct motion_dir *dir = &obj->dir[d];
         dir->occlusion = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
         if (!dir->occlusion)
             goto error;
-        ADD_STAGE(obj, &flow, motion_occlusion_pass, d, dir->occlusion);
+        ADD_STAGE(obj, &flow, motion_occlusion_pass, d, dir->occlusion, .other = field[!d]);
     }
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(direction & (1 << d)))
             continue;
-        pl_tex flow = final_flow(&obj->dir[d]);
+        pl_tex flow = field[d];
         const int fw = flow->params.w, fh = flow->params.h;
         struct motion_dir *dir = &obj->dir[d];
         dir->quality = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
@@ -2405,8 +2399,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(direction & (1 << d)))
             continue;
-        pl_tex flow = final_flow(&obj->dir[d]);
-        const int fw = flow->params.w, fh = flow->params.h;
+        const int fw = field[d]->params.w, fh = field[d]->params.h;
         struct motion_dir *dir = &obj->dir[d];
         dir->output = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
         if (!dir->output)
@@ -2428,9 +2421,9 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                 goto error;
 
             // From the blocks, even if the field is refined
-            pl_tex coarse = pl_pyramid_base(obj->dir[d].coarse);
-            ADD_STAGE(obj, &coarse, motion_global_hist_pass,   d);
-            ADD_STAGE(obj, &coarse, motion_global_median_pass, d);
+            pl_tex flow = coarse[d];
+            ADD_STAGE(obj, &flow, motion_global_hist_pass,   d);
+            ADD_STAGE(obj, &flow, motion_global_median_pass, d);
         }
     }
 
