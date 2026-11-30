@@ -2215,7 +2215,7 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
             const struct motion_dir *dir = &obj->dir[d];
             add_stage(obj, d, i, &flow[d], motion_search_pass, dir->raw.elem[i]);
             add_stage(obj, d, i, &flow[d], motion_smooth_pass, dir->coarse.elem[i]);
-            if (i == levels - 1 && i > 0) // only needed for subsequent levels
+            if (i == levels - 1)
                 add_stage(obj, d, i, &flow[d], motion_gain_pass, NULL);
         }
     }
@@ -2311,8 +2311,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_refine(gpu, obj, w, h, mv_fmt, field))
         goto error;
 
-    // Only the levels below the top one compensate the gain
-    for (enum dir d = 0; levels > 1 && d < NUM_DIRS; d++) {
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
         obj->dir[d].gain = pl_buf_create(gpu, pl_buf_params(
             .size        = sizeof(float),
             .storable    = true,
