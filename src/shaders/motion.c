@@ -91,7 +91,6 @@ struct sh_motion_obj {
         pl_tex_pyramid input;  // input features
         pl_tex_pyramid raw;    // coarse flow field (blocks), before smoothing
         pl_tex_pyramid coarse; // coarse flow field (blocks), after smoothing
-        pl_tex_pyramid fine;   // fine flow field (pixels), or {0}
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
@@ -560,7 +559,6 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
         pl_pyramid_destroy(gpu, &obj->dir[d].input);
         pl_pyramid_destroy(gpu, &obj->dir[d].raw);
         pl_pyramid_destroy(gpu, &obj->dir[d].coarse);
-        pl_pyramid_destroy(gpu, &obj->dir[d].fine);
         pl_buf_destroy(gpu, &obj->dir[d].gain);
         pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
@@ -1784,33 +1782,6 @@ static int refine_plan(const struct pl_motion_estimate_params *params,
     return num;
 }
 
-// Allocate or resize `pyramid` to hold a field for each of the `num` block
-// sizes of `sizes`, at the same index, for frames of `w` x `h`.
-static bool refine_pyramid_recreate(pl_gpu gpu, void *alloc,
-                                    pl_tex_pyramid *pyramid, int w, int h,
-                                    const int sizes[], int num, pl_fmt fmt)
-{
-    pl_pyramid_resize(gpu, alloc, pyramid, num);
-    for (int i = 0; i < num; i++) {
-        const int fw = PL_DIV_UP(w, sizes[i]);
-        const int fh = PL_DIV_UP(h, sizes[i]);
-        bool ok = pl_tex_recreate(gpu, &pyramid->elem[i], pl_tex_params(
-            .w          = fw,
-            .h          = fh,
-            .format     = fmt,
-            .sampleable = true,
-            .storable   = true,
-        ));
-        if (!ok) {
-            PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d refined "
-                        "flow field!", fw, fh);
-            return false;
-        }
-    }
-
-    return true;
-}
-
 // Generates the occlusion map from both directions of the flow map
 static bool motion_occlusion_pass(pl_dispatch dispatch,
                                   struct sh_motion_obj *obj,
@@ -2264,22 +2235,23 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 }
 
 static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, pl_fmt fmt,
-                                pl_tex flow[NUM_DIRS])
+                                int w, int h, pl_tex flow[NUM_DIRS])
 {
     int refine[MOTION_MAX_REFINE_PASSES];
     const int num = refine_plan(&obj->params, refine);
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        pl_tex_pyramid *fine = &obj->dir[d].fine;
-        if (!refine_pyramid_recreate(gpu, obj, fine, w, h, refine, num, fmt))
-            return false;
-    }
 
     // Interleave directions, starting with the coarsest
     for (int i = num - 1; i >= 0; i--) {
-        stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
-        for (enum dir d = 0; d < NUM_DIRS; d++)
-            ADD_STAGE(obj, &flow[d], pass, d, obj->dir[d].fine.elem[i]);
+        const int bs = refine[i];
+        const int fw = PL_DIV_UP(w, bs);
+        const int fh = PL_DIV_UP(h, bs);
+        stage_fn pass = bs == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
+        for (enum dir d = 0; d < NUM_DIRS; d++) {
+            pl_tex fine = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 2, 16);
+            if (!fine)
+                return false;
+            ADD_STAGE(obj, &flow[d], pass, d, fine);
+        }
     }
 
     return true;
@@ -2349,7 +2321,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
-    if (!motion_setup_refine(gpu, obj, w, h, mv_fmt, field))
+    if (!motion_setup_refine(gpu, obj, w, h, field))
         goto error;
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
