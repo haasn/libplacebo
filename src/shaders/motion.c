@@ -99,6 +99,9 @@ struct sh_motion_obj {
     // Passes of the estimation, in the order they run
     PL_ARRAY(struct stage) stages;
 
+    // Fields the stages read and write, see `field_create`
+    PL_ARRAY(pl_tex) fields;
+
     // --- Temporary buffers used only within a motion estimation call
     struct {
         pl_buf hist;          // Histogram for global motion estimation
@@ -563,11 +566,10 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
         pl_pyramid_destroy(gpu, &obj->dir[d].coarse);
         pl_pyramid_destroy(gpu, &obj->dir[d].fine);
         pl_buf_destroy(gpu, &obj->dir[d].gain);
-        pl_tex_destroy(gpu, &obj->dir[d].occlusion);
-        pl_tex_destroy(gpu, &obj->dir[d].quality);
-        pl_tex_destroy(gpu, &obj->dir[d].output);
         pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
+    for (int i = 0; i < obj->fields.num; i++)
+        pl_tex_destroy(gpu, &obj->fields.elem[i]);
     pl_buf_destroy(gpu, &obj->scratch.hist);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
@@ -2176,6 +2178,43 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     ));
 }
 
+static pl_fmt field_fmt(pl_gpu gpu, enum pl_fmt_type type, int comps, int bits)
+{
+    pl_fmt fmt = pl_find_fmt(gpu, type, comps, bits, 0,
+                             PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+    if (!fmt) {
+        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
+                    "%d component %s format available!", comps,
+               type == PL_FMT_UNORM ? "unorm" : "float");
+    }
+
+    return fmt;
+}
+
+// The field is owned by `obj`. Returns NULL on failure.
+static pl_tex field_create(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
+                           enum pl_fmt_type type, int comps, int bits)
+{
+    pl_fmt fmt = field_fmt(gpu, type, comps, bits);
+    if (!fmt)
+        return NULL;
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w          = w,
+        .h          = h,
+        .format     = fmt,
+        .sampleable = true,
+        .storable   = true,
+    ));
+    if (!tex) {
+        PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d field!", w, h);
+        return NULL;
+    }
+
+    PL_ARRAY_APPEND(obj, obj->fields, tex);
+    return tex;
+}
+
 // Appends a stage running `pass` to `obj->stages`, that reads `*field` and
 // leaves `output` for the next one there. Returns the new stage.
 static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
@@ -2334,91 +2373,40 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
     }
 
-    pl_fmt ofmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
-                              PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-    if (!ofmt) {
-        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
-                    "single component format available!");
-        goto error;
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        if (!(direction & (1 << d)))
+            continue;
+        pl_tex flow = final_flow(&obj->dir[d]);
+        const int fw = flow->params.w, fh = flow->params.h;
+        struct motion_dir *dir = &obj->dir[d];
+        dir->occlusion = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
+        if (!dir->occlusion)
+            goto error;
+        add_stage(obj, d, 0, &flow, motion_occlusion_pass, dir->occlusion);
     }
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(direction & (1 << d)))
             continue;
         pl_tex flow = final_flow(&obj->dir[d]);
-        const int ow = flow->params.w, oh = flow->params.h;
-        bool ok = pl_tex_recreate(gpu, &obj->dir[d].occlusion, pl_tex_params(
-            .w          = ow,
-            .h          = oh,
-            .format     = ofmt,
-            .sampleable = true,
-            .storable   = true,
-        ));
-        if (!ok) {
-            PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d "
-                        "occlusion map!", ow, oh);
+        const int fw = flow->params.w, fh = flow->params.h;
+        struct motion_dir *dir = &obj->dir[d];
+        dir->quality = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
+        if (!dir->quality)
             goto error;
-        }
-
-        add_stage(obj, d, 0, &flow, motion_occlusion_pass, obj->dir[d].occlusion);
-    }
-
-    pl_fmt qfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
-                              PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-    if (!qfmt) {
-        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
-                    "single component format available!");
-        goto error;
+        add_stage(obj, d, 0, &flow, motion_quality_pass, dir->quality);
     }
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!(direction & (1 << d)))
             continue;
         pl_tex flow = final_flow(&obj->dir[d]);
-        const int qw = flow->params.w, qh = flow->params.h;
-        bool ok = pl_tex_recreate(gpu, &obj->dir[d].quality, pl_tex_params(
-            .w          = qw,
-            .h          = qh,
-            .format     = qfmt,
-            .sampleable = true,
-            .storable   = true,
-        ));
-        if (!ok) {
-            PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d quality "
-                        "texture!", qw, qh);
+        const int fw = flow->params.w, fh = flow->params.h;
+        struct motion_dir *dir = &obj->dir[d];
+        dir->output = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
+        if (!dir->output)
             goto error;
-        }
-
-        add_stage(obj, d, 0, &flow, motion_quality_pass, obj->dir[d].quality);
-    }
-
-    pl_fmt out_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
-                                 PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-    if (!out_fmt) {
-        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
-                    "four component float format available!");
-        goto error;
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        pl_tex flow = final_flow(&obj->dir[d]);
-        const int ow = flow->params.w, oh = flow->params.h;
-        bool ok = pl_tex_recreate(gpu, &obj->dir[d].output, pl_tex_params(
-            .w          = ow,
-            .h          = oh,
-            .format     = out_fmt,
-            .sampleable = true,
-            .storable   = true,
-        ));
-        if (!ok) {
-            PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d "
-                        "output field!", ow, oh);
-            goto error;
-        }
-
-        add_stage(obj, d, 0, &field[d], motion_output_pass, obj->dir[d].output);
+        add_stage(obj, d, 0, &field[d], motion_output_pass, dir->output);
     }
 
     if (features & PL_MOTION_GLOBAL) {
