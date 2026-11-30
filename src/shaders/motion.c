@@ -1026,9 +1026,8 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // brightness between the frames, as on a fade, otherwise outweighs
     // the match of the content. Its vectors then measure that change,
     // which the levels below compensate.
-    pl_tex flow = field->elem[level];
-    const bool top = flow == pl_pyramid_tip(*field);
-    const bool base = flow == pl_pyramid_base(*field);
+    const bool top = level == dir->input.num - 1;
+    const bool base = level == 0;
     const bool coarsest = top && !base;
     pl_buf gain_buf = top ? NULL : dir->gain;
 
@@ -1473,7 +1472,8 @@ static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     pl_tex prev_tex = dir->input.elem[level];
     pl_tex next_tex = obj->dir[!d].input.elem[level];
     pl_tex flow_tex = s->input, out_tex = s->output;
-    pl_buf gain_buf = out_tex == pl_pyramid_tip(dir->coarse) ? NULL : dir->gain;
+    const bool top = level == dir->input.num - 1;
+    pl_buf gain_buf = top ? NULL : dir->gain;
 
     const int bs = obj->params.block_size_coarse;
     const int grid_w = out_tex->params.w, grid_h = out_tex->params.h;
