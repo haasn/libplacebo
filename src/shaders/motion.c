@@ -2180,9 +2180,9 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
 }
 
 // Appends a stage running `pass` to `obj->stages`, that reads `*field` and
-// leaves `output` for the next one there.
-static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
-                      pl_tex *field, stage_fn pass, pl_tex output)
+// leaves `output` for the next one there. Returns the new stage.
+static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
+                               pl_tex *field, stage_fn pass, pl_tex output)
 {
     PL_ARRAY_APPEND(obj, obj->stages, (struct stage) {
         .pass   = pass,
@@ -2194,6 +2194,7 @@ static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
 
     if (output)
         *field = output;
+    return &obj->stages.elem[obj->stages.num - 1];
 }
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
