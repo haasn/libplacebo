@@ -57,13 +57,16 @@ struct stage;
 typedef bool (*stage_fn)(pl_dispatch dispatch, struct sh_motion_obj *obj,
                          const struct stage *s);
 
-// One pass of the estimation
+// Arguments for each motion estimation pass
 struct stage {
-    stage_fn pass; // dispatches it
+    // Used as positional arguments, don't re-order
+    stage_fn pass; // pass function to dispatch
     enum dir dir;  // direction it estimates
-    int level;     // level of the luma pyramids it works on
-    pl_tex input;  // field it reads, or NULL
     pl_tex output; // field it writes, or NULL
+    pl_tex input;  // field it reads, or NULL
+
+    // For the hierarchical search stages
+    int level;     // level of the luma pyramids it works on
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -2179,22 +2182,18 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     ));
 }
 
-// Appends a stage running `pass` to `obj->stages`, that reads `*field` and
-// leaves `output` for the next one there.
-static void add_stage(struct sh_motion_obj *obj, enum dir d, int level,
-                      pl_tex *field, stage_fn pass, pl_tex output)
+// Append a new motion estimation stage and update `input` in-place
+static void add_stage(struct sh_motion_obj *obj, pl_tex *input, struct stage stage)
 {
-    PL_ARRAY_APPEND(obj, obj->stages, (struct stage) {
-        .pass   = pass,
-        .dir    = d,
-        .level  = level,
-        .input  = *field,
-        .output = output,
-    });
-
-    if (output)
-        *field = output;
+    pl_assert(!stage.input);
+    stage.input = *input;
+    PL_ARRAY_APPEND(obj, obj->stages, stage);
+    if (stage.output)
+        *input = stage.output;
 }
+
+#define ADD_STAGE(obj, input, ...) \
+    add_stage(obj, input, (struct stage){ __VA_ARGS__ })
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int levels,
@@ -2213,10 +2212,10 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     for (int i = levels - 1; i >= 0; i--) {
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             const struct motion_dir *dir = &obj->dir[d];
-            add_stage(obj, d, i, &flow[d], motion_search_pass, dir->raw.elem[i]);
-            add_stage(obj, d, i, &flow[d], motion_smooth_pass, dir->coarse.elem[i]);
+            ADD_STAGE(obj, &flow[d], motion_search_pass, d, dir->raw.elem[i],    .level = i);
+            ADD_STAGE(obj, &flow[d], motion_smooth_pass, d, dir->coarse.elem[i], .level = i);
             if (i == levels - 1)
-                add_stage(obj, d, i, &flow[d], motion_gain_pass, NULL);
+                ADD_STAGE(obj, &flow[d], motion_gain_pass, d);
         }
     }
 
@@ -2239,7 +2238,7 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
     for (int i = num - 1; i >= 0; i--) {
         stage_fn pass = refine[i] == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
         for (enum dir d = 0; d < NUM_DIRS; d++)
-            add_stage(obj, d, 0, &flow[d], pass, obj->dir[d].fine.elem[i]);
+            ADD_STAGE(obj, &flow[d], pass, d, obj->dir[d].fine.elem[i]);
     }
 
     return true;
@@ -2357,7 +2356,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
         }
 
-        add_stage(obj, d, 0, &flow, motion_occlusion_pass, obj->dir[d].occlusion);
+        ADD_STAGE(obj, &flow, motion_occlusion_pass, d, obj->dir[d].occlusion);
     }
 
     pl_fmt qfmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
@@ -2386,7 +2385,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
         }
 
-        add_stage(obj, d, 0, &flow, motion_quality_pass, obj->dir[d].quality);
+        ADD_STAGE(obj, &flow, motion_quality_pass, d, obj->dir[d].quality);
     }
 
     pl_fmt out_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
@@ -2415,7 +2414,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
         }
 
-        add_stage(obj, d, 0, &field[d], motion_output_pass, obj->dir[d].output);
+        ADD_STAGE(obj, &field[d], motion_output_pass, d, obj->dir[d].output);
     }
 
     if (features & PL_MOTION_GLOBAL) {
@@ -2433,8 +2432,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
             // From the blocks, even if the field is refined
             pl_tex coarse = pl_pyramid_base(obj->dir[d].coarse);
-            add_stage(obj, d, 0, &coarse, motion_global_hist_pass, NULL);
-            add_stage(obj, d, 0, &coarse, motion_global_median_pass, NULL);
+            ADD_STAGE(obj, &coarse, motion_global_hist_pass,   d);
+            ADD_STAGE(obj, &coarse, motion_global_median_pass, d);
         }
     }
 
