@@ -86,8 +86,6 @@ struct sh_motion_obj {
     // --- Inputs/outputs for the current frame pair, in each direction
     struct motion_dir {
         pl_tex_pyramid input;  // input features
-        pl_tex_pyramid raw;    // coarse flow field (blocks), before smoothing
-        pl_tex_pyramid coarse; // coarse flow field (blocks), after smoothing
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
@@ -100,6 +98,7 @@ struct sh_motion_obj {
 
     // Fields the stages read and write, see `field_create`
     PL_ARRAY(pl_tex) fields;
+    PL_ARRAY(pl_tex_pyramid) pyramids;
 
     // --- Temporary buffers used only within a motion estimation call
     struct {
@@ -535,32 +534,18 @@ static int pyramid_num_levels(int w, int h,
     return PL_MIN(params->pyramid_levels, pl_pyramid_max_levels(w, h));
 }
 
-// Format for motion vector fields, holding `vec2(mv.x, mv.y)`. Prefer 16 bit
-// floats but fall back to 32 bits.
-static pl_fmt flow_fmt(pl_gpu gpu)
-{
-    static const enum pl_fmt_caps caps = PL_FMT_CAP_STORABLE |
-                                         PL_FMT_CAP_LINEAR;
-
-    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 2, 16, 0, caps);
-    if (fmt)
-        return fmt;
-
-    return pl_find_fmt(gpu, PL_FMT_FLOAT, 2, 32, 0, caps);
-}
-
 static void motion_uninit(pl_gpu gpu, void *ptr)
 {
     struct sh_motion_obj *obj = ptr;
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         pl_pyramid_destroy(gpu, &obj->dir[d].input);
-        pl_pyramid_destroy(gpu, &obj->dir[d].raw);
-        pl_pyramid_destroy(gpu, &obj->dir[d].coarse);
         pl_buf_destroy(gpu, &obj->dir[d].gain);
         pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
     for (int i = 0; i < obj->fields.num; i++)
         pl_tex_destroy(gpu, &obj->fields.elem[i]);
+    for (int i = 0; i < obj->pyramids.num; i++)
+        pl_pyramid_destroy(gpu, &obj->pyramids.elem[i]);
     pl_buf_destroy(gpu, &obj->scratch.hist);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
@@ -2179,6 +2164,30 @@ static pl_tex field_create(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     return tex;
 }
 
+// Like `field_create`, for a pyramid of `levels` fields, the first `w` x `h`.
+static bool pyramid_create(pl_gpu gpu, struct sh_motion_obj *obj,
+                           pl_tex_pyramid *pyramid, int levels, int w, int h,
+                           enum pl_fmt_type type, int comps, int bits)
+{
+    pl_fmt fmt = field_fmt(gpu, type, comps, bits);
+    if (!fmt)
+        return false;
+
+    PL_ARRAY_APPEND(obj, obj->pyramids, (pl_tex_pyramid) {0});
+    pl_tex_pyramid *owned = &obj->pyramids.elem[obj->pyramids.num - 1];
+    if (!pl_pyramid_recreate(gpu, obj, owned, levels, pl_tex_params(
+            .w          = w,
+            .h          = h,
+            .format     = fmt,
+            .sampleable = true,
+            .storable   = true,
+        )))
+        return false;
+
+    *pyramid = *owned;
+    return true;
+}
+
 // Appends a stage running `pass` to `obj->stages`, that reads `*field` and
 // leaves `output` for the next one there. Returns the new stage.
 static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
@@ -2198,13 +2207,15 @@ static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
 }
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int levels,
-                                const struct pl_tex_params *flow_params,
-                                pl_tex flow[NUM_DIRS])
+                                int w, int h, int levels, pl_tex flow[NUM_DIRS])
 {
+    // The search covers the trailing partial blocks as well
+    const int bs = obj->params.block_size_coarse;
+    const int fw = PL_DIV_UP(w, bs), fh = PL_DIV_UP(h, bs);
+    pl_tex_pyramid raw[NUM_DIRS], coarse[NUM_DIRS];
     for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].raw,    levels, flow_params) ||
-            !pl_pyramid_recreate(gpu, obj, &obj->dir[d].coarse, levels, flow_params))
+        if (!pyramid_create(gpu, obj, &raw[d], levels, fw, fh, PL_FMT_FLOAT, 2, 16) ||
+            !pyramid_create(gpu, obj, &coarse[d], levels, fw, fh, PL_FMT_FLOAT, 2, 16))
             return false;
     }
 
@@ -2214,11 +2225,10 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     // previous frame pair. Each level is seeded by the smoothed field above it.
     for (int i = levels - 1; i >= 0; i--) {
         for (enum dir d = 0; d < NUM_DIRS; d++) {
-            const struct motion_dir *dir = &obj->dir[d];
             struct stage *search = add_stage(obj, d, i, &flow[d], motion_search_pass,
-                                             dir->raw.elem[i]);
-            search->other = obj->dir[!d].coarse.elem[i];
-            add_stage(obj, d, i, &flow[d], motion_smooth_pass, dir->coarse.elem[i]);
+                                             raw[d].elem[i]);
+            search->other = coarse[!d].elem[i];
+            add_stage(obj, d, i, &flow[d], motion_smooth_pass, coarse[d].elem[i]);
             if (i == levels - 1)
                 add_stage(obj, d, i, &flow[d], motion_gain_pass, NULL);
         }
@@ -2278,17 +2288,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         goto error;
     }
 
-    pl_fmt mv_fmt = flow_fmt(gpu);
-    if (!mv_fmt) {
-        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
-                    "two component float format available!");
-        goto error;
-    }
-
-    // The search covers the trailing partial blocks as well
-    const int grid_w = PL_DIV_UP(w, params->block_size_coarse);
-    const int grid_h = PL_DIV_UP(h, params->block_size_coarse);
-
     const struct pl_tex_params *input_params = pl_tex_params(
         .w          = w,
         .h          = h,
@@ -2298,17 +2297,9 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = fmt->caps & PL_FMT_CAP_STORABLE,
     );
 
-    const struct pl_tex_params *flow_params = pl_tex_params(
-        .w          = grid_w,
-        .h          = grid_h,
-        .format     = mv_fmt,
-        .sampleable = true,
-        .storable   = true,
-    );
-
     // The latest field of each direction, that the next stages start from
     pl_tex field[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, levels, flow_params, field))
+    if (!motion_setup_search(gpu, obj, w, h, levels, field))
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
