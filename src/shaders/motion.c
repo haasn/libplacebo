@@ -64,6 +64,7 @@ struct stage {
     enum dir dir;  // direction it estimates
     pl_tex output; // field it writes, or NULL
     pl_tex input;  // field it reads, or NULL
+    pl_tex other;  // field of the other direction it reads, or NULL
 
     // For the hierarchical search stages
     int level;     // level of the luma pyramids it works on
@@ -1019,7 +1020,6 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const enum dir d = s->dir;
     const int level = s->level;
     const struct motion_dir *dir = &obj->dir[d];
-    const pl_tex_pyramid *field = &dir->coarse;
     pl_tex prev_tex = dir->input.elem[level];
     pl_tex next_tex = obj->dir[!d].input.elem[level];
     pl_tex parent_tex = s->input, out_tex = s->output;
@@ -1037,17 +1037,14 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // Seed the motion search using the prior at the corresponding
     // level of the motion search pyramid.
     enum motion_prior prior_kind = MOTION_PRIOR_SAME;
-    const pl_tex_pyramid *prior_field = field;
     if (d == FWD && obj->valid) {
         prior_kind = MOTION_PRIOR_NEGATE;
-        prior_field = &obj->dir[BWD].coarse;
     } else if (d == BWD) {
         prior_kind = MOTION_PRIOR_INVERT;
-        prior_field = &obj->dir[FWD].coarse;
     }
 
     const bool use_prior = prior_kind != MOTION_PRIOR_SAME || obj->valid;
-    pl_tex prior_tex = use_prior ? prior_field->elem[level] : NULL;
+    pl_tex prior_tex = use_prior ? s->other : NULL;
 
     struct motion_geometry geometry;
     if (!motion_plan(gpu, &obj->params, coarsest,
@@ -2208,12 +2205,20 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 
     // Both directions level by level, the forward one first: the temporal
     // prior of the backward search reads the smoothed forward field of the
-    // same level. Each level is seeded by the smoothed field above it.
+    // same level, and that of the forward search the backward field of the
+    // previous frame pair. Each level is seeded by the smoothed field above it.
     for (int i = levels - 1; i >= 0; i--) {
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             const struct motion_dir *dir = &obj->dir[d];
-            ADD_STAGE(obj, &flow[d], motion_search_pass, d, dir->raw.elem[i],    .level = i);
-            ADD_STAGE(obj, &flow[d], motion_smooth_pass, d, dir->coarse.elem[i], .level = i);
+            ADD_STAGE(obj, &flow[d], motion_search_pass, d, dir->raw.elem[i],
+                .level = i,
+                .other = obj->dir[!d].coarse.elem[i]
+            );
+
+            ADD_STAGE(obj, &flow[d], motion_smooth_pass, d, dir->coarse.elem[i],
+                .level = i
+            );
+
             if (i == levels - 1)
                 ADD_STAGE(obj, &flow[d], motion_gain_pass, d);
         }
