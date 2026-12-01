@@ -69,7 +69,7 @@ struct stage {
     // Only for the round trip checks, see `motion_check_pass`
     pl_tex parent;     // checked field that `input` was refined from, or NULL
     pl_tex filled_in;  // how much of each vector of `parent` was filled in
-    pl_tex filled_out; // the same for `output`, or NULL if nothing reads it
+    pl_tex filled_out; // the same for `output`, or NULL for the final field
     int block_size;    // pixels of `level` per vector of `input`
     int parent_size;   // the same for `parent`
 };
@@ -96,7 +96,7 @@ struct sh_motion_obj {
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
-        pl_tex output;         // flow field with quality and visibility
+        pl_tex output;         // final flow field, see `pl_motion_get_flow`
         pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
 
@@ -1778,7 +1778,8 @@ static int refine_plan(const struct pl_motion_estimate_params *params,
 // Checks each vector of `s->input` against `s->other`, by how close the vector
 // where it lands comes to leading back, and mixes those that fail with the
 // most visible vector around their parent. Writes (mv, conf, vis), and how
-// much of each vector was filled in.
+// much of each vector was filled in. The final field instead holds the
+// confidence in the vector as found, before it was mixed, as `vis`.
 static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                               const struct stage *s)
 {
@@ -1792,7 +1793,7 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // the same level. `blocks` of them make up a block of the parent.
     const int ratio = bs == obj->params.block_size_coarse ? 2 : 1;
     const int blocks = s->parent_size / bs;
-    const bool has_filled = s->filled_out != NULL;
+    const bool final = s->filled_out == NULL;
     const int pw = has_parent ? s->parent->params.w : 1;
     const int ph = has_parent ? s->parent->params.h : 1;
 
@@ -1809,7 +1810,7 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         parent = bind_tex(sh, "parent", s->parent);
         filled_in = bind_tex(sh, "filled_in", s->filled_in);
     }
-    if (has_filled)
+    if (!final)
         filled_out = bind_img(sh, "filled_out", s->filled_out);
 
     ident_t conf_fn = sh_fresh(sh, "check_conf");
@@ -1839,6 +1840,7 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
             dist = min(dist, length(mv + texelFetch($other, b, 0).xy));         \
         }                                                                       \
         float conf = $conf_fn(dist);                                            \
+        float found = conf;                                                     \
                                                                                 \
         /* The visibility of a vector is the confidence in it, but one that */  \
         /* leaves the frame cannot be checked, so it is kept.               */  \
@@ -1882,9 +1884,12 @@ static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
             }                                                                   \
         @}                                                                      \
                                                                                 \
-        imageStore($out, blk, vec4(mv, conf, vis));                             \
-        @if (has_filled)                                                        \
+        @if (final) {                                                           \
+            imageStore($out, blk, vec4(mv, conf, found));                       \
+        @} else {                                                               \
+            imageStore($out, blk, vec4(mv, conf, vis));                         \
             imageStore($filled_out, blk, vec4(filled, 0.0, 0.0, 0.0));          \
+        @}                                                                      \
     }
     // clang-format on
 
@@ -2504,6 +2509,9 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_refine(gpu, obj, w, h, field, filled))
         goto error;
 
+    for (enum dir d = 0; d < NUM_DIRS; d++)
+        obj->dir[d].output = field[d];
+
     // Every level below the top one, and the passes after the search,
     // compensate the gain
     for (enum dir d = 0; d < NUM_DIRS; d++) {
@@ -2524,43 +2532,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].input, levels,
                                  input_params))
             goto error;
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        pl_tex flow = field[d];
-        const int fw = flow->params.w, fh = flow->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->occlusion = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
-        if (!dir->occlusion)
-            goto error;
-        struct stage *occl = add_stage(obj, d, 0, &flow, motion_occlusion_pass,
-                                       dir->occlusion);
-        occl->other = field[!d];
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        pl_tex flow = field[d];
-        const int fw = flow->params.w, fh = flow->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->quality = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
-        if (!dir->quality)
-            goto error;
-        add_stage(obj, d, 0, &flow, motion_quality_pass, dir->quality);
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        const int fw = field[d]->params.w, fh = field[d]->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->output = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
-        if (!dir->output)
-            goto error;
-        add_stage(obj, d, 0, &field[d], motion_output_pass, dir->output);
     }
 
     if (features & PL_MOTION_GLOBAL) {
