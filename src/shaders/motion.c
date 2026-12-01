@@ -102,6 +102,9 @@ struct sh_motion_obj {
     // Passes of the estimation, in the order they run
     PL_ARRAY(struct stage) stages;
 
+    // Temporary textures used for intermediate results for this frame pair
+    PL_ARRAY(pl_tex_pyramid) textures;
+
     // --- Temporary buffers used only within a motion estimation call
     struct {
         pl_buf hist;          // Histogram for global motion estimation
@@ -571,6 +574,8 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
         pl_tex_destroy(gpu, &obj->dir[d].output);
         pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
+    for (int i = 0; i < obj->textures.num; i++)
+        pl_pyramid_destroy(gpu, &obj->textures.elem[i]);
     pl_buf_destroy(gpu, &obj->scratch.hist);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
@@ -2177,6 +2182,47 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
         .shader        = &sh,
         .dispatch_size = { 1, 1, 1 },
     ));
+}
+
+// Allocate a new texture pyramid owned by the state object, or {0} on failure
+static pl_tex_pyramid
+pyramid_create(pl_gpu gpu, struct sh_motion_obj *obj, int levels, int w, int h,
+               enum pl_fmt_type type, int comps, int bits)
+{
+    pl_tex_pyramid pyramid = {0};
+    pl_fmt fmt = pl_find_fmt(gpu, type, comps, bits, 0,
+                             PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+    if (!fmt) {
+        PL_ERR(gpu, "pl_motion_estimate: no storable, linearly filterable "
+                    "%d component %s format available!", comps,
+               type == PL_FMT_UNORM ? "unorm" : "float");
+        return pyramid;
+    }
+
+    bool ok = pl_pyramid_recreate(gpu, obj, &pyramid, levels, pl_tex_params(
+        .w          = w,
+        .h          = h,
+        .format     = fmt,
+        .sampleable = true,
+        .storable   = true,
+    ));
+
+    if (!ok) {
+        PL_ERR(gpu, "pl_motion_estimate: failed creating %dx%d texture%s!",
+               w, h, levels > 1 ? " pyramid" : "");
+        pl_pyramid_destroy(gpu, &pyramid);
+        return pyramid;
+    }
+
+    PL_ARRAY_APPEND(obj, obj->textures, pyramid);
+    return pyramid;
+}
+
+static inline pl_tex field_create(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
+                                  enum pl_fmt_type type, int comps, int bits)
+{
+    const pl_tex_pyramid pyramid = pyramid_create(gpu, obj, 1, w, h, type, comps, bits);
+    return pyramid.num ? pyramid.elem[0] : NULL;
 }
 
 // Append a new motion estimation stage and update `input` in-place
