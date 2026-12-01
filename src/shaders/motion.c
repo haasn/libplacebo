@@ -72,7 +72,7 @@ struct stage {
     // Only for the inline fill, see `motion_fill_inline`
     pl_tex parent;  // filled field that `input` was refined from, or NULL
     pl_tex tmp_in;  // extra side-data carrying information about the fill
-    pl_tex tmp_out; // or NULL, for the last pass
+    pl_tex tmp_out; // or NULL, for the final field
     int block_size;  // pixels of `level` per vector of `input`
     int parent_size; // the same for `parent`
 };
@@ -99,7 +99,7 @@ struct sh_motion_obj {
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex occlusion;      // occlusion map, or NULL
         pl_tex quality;        // flow quality estimate, or NULL
-        pl_tex output;         // flow field with quality and visibility
+        pl_tex output;         // final flow field, see `pl_motion_get_flow`
         pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
 
@@ -1832,6 +1832,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
         /* The confidence is a function of the round-trip distance. */          \
         float conf = dist * ${const float: 1.0f / MOTION_FILL_INLINE_FALLOFF};  \
         conf = exp(-conf * conf);                                               \
+        float found = conf;                                                     \
                                                                                 \
         /* The visibility of a vector is initially equal to its confidence,  */ \
         /* but vectors that leave the frame are always considered visible.   */ \
@@ -1875,9 +1876,13 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             }                                                                   \
         @}                                                                      \
                                                                                 \
-        imageStore($out, blk, vec4(mv, conf, vis));                             \
-        @if (!is_last)                                                          \
+        @if (is_last) {                                                         \
+            /* Store the raw visibility, not the replacement */                 \
+            imageStore($out, blk, vec4(mv, conf, found));                       \
+        @} else {                                                               \
+            imageStore($out, blk, vec4(mv, conf, vis));                         \
             imageStore($tmp_out, blk, vec4(filled, 0.0, 0.0, 0.0));             \
+        @}                                                                      \
     }
     // clang-format on
 
@@ -2473,6 +2478,9 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_refine(gpu, obj, w, h, field, fill_tmp))
         goto error;
 
+    for (enum dir d = 0; d < NUM_DIRS; d++)
+        obj->dir[d].output = field[d];
+
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         obj->dir[d].gain = pl_buf_create(gpu, pl_buf_params(
             .size        = sizeof(float),
@@ -2491,41 +2499,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         if (!pl_pyramid_recreate(gpu, obj, &obj->dir[d].input, levels,
                                  input_params))
             goto error;
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        pl_tex flow = field[d];
-        const int fw = flow->params.w, fh = flow->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->occlusion = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
-        if (!dir->occlusion)
-            goto error;
-        ADD_STAGE(obj, &flow, motion_occlusion_pass, d, dir->occlusion, .other = field[!d]);
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        pl_tex flow = field[d];
-        const int fw = flow->params.w, fh = flow->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->quality = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
-        if (!dir->quality)
-            goto error;
-        ADD_STAGE(obj, &flow, motion_quality_pass, d, dir->quality);
-    }
-
-    for (enum dir d = 0; d < NUM_DIRS; d++) {
-        if (!(direction & (1 << d)))
-            continue;
-        const int fw = field[d]->params.w, fh = field[d]->params.h;
-        struct motion_dir *dir = &obj->dir[d];
-        dir->output = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
-        if (!dir->output)
-            goto error;
-        ADD_STAGE(obj, &field[d], motion_output_pass, d, dir->output);
     }
 
     if (features & PL_MOTION_GLOBAL) {
