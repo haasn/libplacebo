@@ -73,6 +73,8 @@ struct stage {
     pl_tex parent;  // filled field that `input` was refined from, or NULL
     pl_tex tmp_in;  // extra side-data carrying information about the fill
     pl_tex tmp_out; // or NULL, for the last pass
+    int block_size;  // pixels of `level` per vector of `input`
+    int parent_size; // the same for `parent`
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -1781,10 +1783,16 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
 {
     pl_tex frame = obj->dir[s->dir].input.elem[s->level];
     const int w = frame->params.w, h = frame->params.h;
-    const int bs = obj->params.block_size_coarse;
+    const int bs = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
     const bool is_last    = s->tmp_out == NULL;
+
+    // Each parent vector covers `blocks` x `blocks` vectors, and is scaled by
+    // `scale`: the coarse levels are filled from the level above, the refined
+    // ones from the same level.
+    const int blocks = s->parent_size / bs;
+    const float scale = bs == obj->params.block_size_coarse ? 2.0f : 1.0f;
     const int pw = has_parent ? s->parent->params.w : 1;
     const int ph = has_parent ? s->parent->params.h : 1;
 
@@ -1836,7 +1844,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             /* Filled in vectors agree with the other direction, which is    */ \
             /* filled in from the same content, whether right or not.        */ \
             ivec2 pgrid = ivec2(${const int: pw}, ${const int: ph});            \
-            ivec2 pblk = min(blk / 2, pgrid - 1);                               \
+            ivec2 pblk = min(blk / ${const int: blocks}, pgrid - 1);            \
             filled = texelFetch($tmp_in, pblk, 0).x;                            \
             conf = mix(conf, min(conf, texelFetch($parent, pblk, 0).z), filled);\
                                                                                 \
@@ -1854,6 +1862,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
                     best_found = f;                                             \
                 }                                                               \
             }                                                                   \
+            best.xy *= ${const float: scale};                                   \
                                                                                 \
             float best_vis = best.w;                                            \
             if (best_vis > vis) {                                               \
@@ -1861,7 +1870,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
                 float fr = wp / (vis + wp);                                     \
                 conf = mix(conf, min(conf, best.z), fr);                        \
                 filled = max(filled, fr);                                       \
-                mv = (vis * mv + wp * 2.0 * best.xy) / (vis + wp);              \
+                mv = (vis * mv + wp * best.xy) / (vis + wp);                    \
                 vis = (vis * vis + wp * best_vis) / (vis + wp);                 \
             }                                                                   \
         @}                                                                      \
@@ -2297,9 +2306,9 @@ static void add_stage(struct sh_motion_obj *obj, pl_tex *input, struct stage sta
     add_stage(obj, input, (struct stage){ __VA_ARGS__ })
 
 static bool add_inline_fill(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
-                            int level, pl_tex *field, pl_tex other,
-                            pl_tex parent, pl_tex *tmp, pl_tex output,
-                            bool is_last)
+                            int level, int bs, int pbs, pl_tex *field,
+                            pl_tex other, pl_tex parent, pl_tex *tmp,
+                            pl_tex output, bool is_last)
 {
     pl_tex tmp_out = NULL;
     if (!is_last) {
@@ -2315,13 +2324,16 @@ static bool add_inline_fill(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
         .parent     = parent,
         .tmp_in     = parent ? *tmp : NULL,
         .tmp_out    = tmp_out,
+        .block_size = bs,
+        .parent_size = pbs,
     );
     *tmp = tmp_out;
     return true;
 }
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, int levels, pl_tex flow[NUM_DIRS])
+                                int w, int h, int levels, pl_tex flow[NUM_DIRS],
+                                pl_tex fill_tmp[NUM_DIRS])
 {
     const bool needs_refine = obj->params.block_size_fine < obj->params.block_size_coarse;
 
@@ -2329,7 +2341,6 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     const int bs = obj->params.block_size_coarse;
     const int fw = PL_DIV_UP(w, bs), fh = PL_DIV_UP(h, bs);
     pl_tex_pyramid raw[NUM_DIRS], smoothed[NUM_DIRS], coarse[NUM_DIRS];
-    pl_tex fill_tmp[NUM_DIRS] = {0};
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         raw[d]      = pyramid_create(gpu, obj, levels, fw, fh, PL_FMT_FLOAT, 2, 16);
@@ -2362,8 +2373,8 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
         const bool is_last = i == 0 && !needs_refine;
         const pl_tex unfilled[NUM_DIRS] = { flow[FWD], flow[BWD] };
         for (enum dir d = 0; d < NUM_DIRS; d++) {
-            if (!add_inline_fill(gpu, obj, d, i, &flow[d], unfilled[!d], parent[d],
-                                 &fill_tmp[d], coarse[d].elem[i], is_last))
+            if (!add_inline_fill(gpu, obj, d, i, bs, 2 * bs, &flow[d], unfilled[!d],
+                                 parent[d], &fill_tmp[d], coarse[d].elem[i], is_last))
                 return false;
 
             if (i == levels - 1)
@@ -2375,23 +2386,39 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 }
 
 static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, pl_tex flow[NUM_DIRS])
+                                int w, int h, pl_tex flow[NUM_DIRS],
+                                pl_tex fill_tmp[NUM_DIRS])
 {
     int refine[MOTION_MAX_REFINE_PASSES];
     const int num = refine_plan(&obj->params, refine);
 
-    // Interleave directions, starting with the coarsest
+    // Interleave directions, starting with the coarsest, and fill each level
+    // inline before the next one is refined from it
+    int pbs = obj->params.block_size_coarse;
     for (int i = num - 1; i >= 0; i--) {
         const int bs = refine[i];
         const int fw = PL_DIV_UP(w, bs);
         const int fh = PL_DIV_UP(h, bs);
         stage_fn pass = bs == 4 ? motion_refine_4x4_pass : motion_refine_1x1_pass;
+        const pl_tex parent[NUM_DIRS] = { flow[FWD], flow[BWD] };
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             pl_tex fine = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 2, 16);
             if (!fine)
                 return false;
             ADD_STAGE(obj, &flow[d], pass, d, fine);
         }
+
+        const pl_tex unfilled[NUM_DIRS] = { flow[FWD], flow[BWD] };
+        for (enum dir d = 0; d < NUM_DIRS; d++) {
+            pl_tex filled = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 4, 16);
+            if (!filled)
+                return false;
+            if (!add_inline_fill(gpu, obj, d, 0, bs, pbs, &flow[d], unfilled[!d],
+                                 parent[d], &fill_tmp[d], filled, i == 0))
+                return false;
+        }
+
+        pbs = bs;
     }
 
     return true;
@@ -2436,13 +2463,14 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = fmt->caps & PL_FMT_CAP_STORABLE,
     );
 
-    // The latest field of each direction, that the next stages start from
-    pl_tex field[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, w, h, levels, field))
+    // The latest field of each direction, that the next stages start from,
+    // and the extra side-data of the latest inline fill
+    pl_tex field[NUM_DIRS] = {0}, fill_tmp[NUM_DIRS] = {0};
+    if (!motion_setup_search(gpu, obj, w, h, levels, field, fill_tmp))
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
-    if (!motion_setup_refine(gpu, obj, w, h, field))
+    if (!motion_setup_refine(gpu, obj, w, h, field, fill_tmp))
         goto error;
 
     for (enum dir d = 0; d < NUM_DIRS; d++) {
