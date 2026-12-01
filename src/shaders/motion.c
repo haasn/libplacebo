@@ -65,6 +65,11 @@ struct stage {
     pl_tex input;  // field it reads, or NULL
     pl_tex output; // field it writes, or NULL
     pl_tex other;  // field of the other direction it reads, or NULL
+
+    // Only for the round trip checks, see `motion_check_pass`
+    pl_tex parent;     // checked field that `input` was refined from, or NULL
+    pl_tex filled_in;  // how much of each vector of `parent` was filled in
+    pl_tex filled_out; // the same for `output`, or NULL if nothing reads it
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -292,6 +297,10 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Round-trip distance, in pixels, below which a vector counts as visible
 // without checking the content at the end of the round trip.
 #define MOTION_OCCLUSION_MIN   0.5f
+
+// Round trip distance, in pixels, at which `motion_check_pass` keeps 1/e of
+// its confidence in a vector.
+#define MOTION_CHECK_FALLOFF 4.0f
 
 // Total number of bins considered when creating the histogram of global
 // motion. NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
@@ -1764,6 +1773,120 @@ static int refine_plan(const struct pl_motion_estimate_params *params,
     return num;
 }
 
+// Checks each vector of `s->input` against `s->other`, by how close the vector
+// where it lands comes to leading back, and mixes those that fail with the
+// most visible vector around their parent. Writes (mv, conf, vis), and how
+// much of each vector was filled in.
+static bool motion_check_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                              const struct stage *s)
+{
+    pl_tex frame = obj->dir[s->dir].input.elem[s->level];
+    const int w = frame->params.w, h = frame->params.h;
+    const int bs = obj->params.block_size_coarse;
+    const int grid_w = s->input->params.w, grid_h = s->input->params.h;
+    const bool has_parent = s->parent != NULL;
+    const bool has_filled = s->filled_out != NULL;
+    const int pw = has_parent ? s->parent->params.w : 1;
+    const int ph = has_parent ? s->parent->params.h : 1;
+
+    pl_shader sh = pass_begin(dispatch, 8, 8, 0,
+                              "motion round trip check (%dx%d)", grid_w, grid_h);
+    if (!sh)
+        return false;
+
+    ident_t flow = bind_tex(sh, "flow", s->input);
+    ident_t other = bind_tex(sh, "other", s->other);
+    ident_t out = bind_img(sh, "flow_out", s->output);
+    ident_t parent = NULL_IDENT, filled_in = NULL_IDENT, filled_out = NULL_IDENT;
+    if (has_parent) {
+        parent = bind_tex(sh, "parent", s->parent);
+        filled_in = bind_tex(sh, "filled_in", s->filled_in);
+    }
+    if (has_filled)
+        filled_out = bind_img(sh, "filled_out", s->filled_out);
+
+    ident_t conf_fn = sh_fresh(sh, "check_conf");
+
+    // clang-format off
+#pragma GLSLH /* motion_check_pass */                                           \
+    /* The confidence in a vector, by how far it misses on the round trip. */   \
+    float $conf_fn(float dist)                                                  \
+    {                                                                           \
+        float x = dist * ${const float: 1.0f / MOTION_CHECK_FALLOFF};           \
+        return exp(-x * x);                                                     \
+    }
+
+#pragma GLSL /* motion_check_pass */                                            \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    ivec2 grid = ivec2(${const int: grid_w}, ${const int: grid_h});             \
+    if (all(lessThan(blk, grid))) {                                             \
+        vec2 mv = texelFetch($flow, blk, 0).xy;                                 \
+        vec2 to = (vec2(blk) + 0.5) * ${const float: (float) bs} + mv;          \
+                                                                                \
+        /* How close the vectors of the other direction around where the        \
+         * vector lands come to leading back. */                                \
+        float dist = 1e30;                                                      \
+        ivec2 b0 = ivec2(floor(to / ${const float: (float) bs} - 0.5));         \
+        for (int k = 0; k < 4; k++) {                                           \
+            ivec2 b = clamp(b0 + ivec2(k & 1, k >> 1), ivec2(0), grid - 1);     \
+            dist = min(dist, length(mv + texelFetch($other, b, 0).xy));         \
+        }                                                                       \
+        float conf = $conf_fn(dist);                                            \
+                                                                                \
+        /* The visibility of a vector is the confidence in it, but one that */  \
+        /* leaves the frame cannot be checked, so it is kept.               */  \
+        float vis = 1.0, filled = 0.0;                                          \
+        if (all(greaterThanEqual(to, vec2(0.0))) &&                             \
+            all(lessThan(to, vec2(${const int: w}, ${const int: h}))))          \
+            vis = conf;                                                         \
+                                                                                \
+        @if (has_parent) {                                                      \
+            /* Filled in vectors agree with the other direction, which is    */ \
+            /* filled in from the same content, whether right or not.        */ \
+            ivec2 pgrid = ivec2(${const int: pw}, ${const int: ph});            \
+            ivec2 pblk = min(blk / 2, pgrid - 1);                               \
+            filled = texelFetch($filled_in, pblk, 0).x;                         \
+            conf = mix(conf, min(conf, texelFetch($parent, pblk, 0).z), filled);\
+                                                                                \
+            /* The vector around the parent that is most visible as found,   */ \
+            /* rather than filled in. The parent itself wins ties.           */ \
+            vec4 best = texelFetch($parent, pblk, 0);                           \
+            float best_found = best.w * (1.0 - filled);                         \
+            for (int k = 0; k < 9; k++) {                                       \
+                ivec2 p = clamp(pblk + ivec2(k % 3, k / 3) - 1, ivec2(0),       \
+                                pgrid - 1);                                     \
+                vec4 pv = texelFetch($parent, p, 0);                            \
+                float f = pv.w * (1.0 - texelFetch($filled_in, p, 0).x);        \
+                if (f > best_found) {                                           \
+                    best = pv;                                                  \
+                    best_found = f;                                             \
+                }                                                               \
+            }                                                                   \
+                                                                                \
+            float best_vis = best.w;                                            \
+            if (best_vis > vis) {                                               \
+                float wp = best_vis * (1.0 - vis);                              \
+                float fr = wp / (vis + wp);                                     \
+                conf = mix(conf, min(conf, best.z), fr);                        \
+                filled = max(filled, fr);                                       \
+                mv = (vis * mv + wp * 2.0 * best.xy) / (vis + wp);              \
+                vis = (vis * vis + wp * best_vis) / (vis + wp);                 \
+            }                                                                   \
+        @}                                                                      \
+                                                                                \
+        imageStore($out, blk, vec4(mv, conf, vis));                             \
+        @if (has_filled)                                                        \
+            imageStore($filled_out, blk, vec4(filled, 0.0, 0.0, 0.0));          \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = grid_w,
+        .height = grid_h,
+    ));
+}
+
 // Generates the occlusion map from both directions of the flow map
 static bool motion_occlusion_pass(pl_dispatch dispatch,
                                   struct sh_motion_obj *obj,
@@ -2206,30 +2329,78 @@ static struct stage *add_stage(struct sh_motion_obj *obj, enum dir d, int level,
     return &obj->stages.elem[obj->stages.num - 1];
 }
 
-static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, int levels, pl_tex flow[NUM_DIRS])
+// Appends the round trip checks of the latest field of each direction in
+// `field` against that of the other one, into `output[d]`. `parent[d]` is the
+// checked field they were refined from, and `filled[d]` how much of each of its
+// vectors was filled in. With `last`, nothing is refined from the output.
+static bool add_checks(pl_gpu gpu, struct sh_motion_obj *obj, int level,
+                       pl_tex field[NUM_DIRS], const pl_tex parent[NUM_DIRS],
+                       pl_tex filled[NUM_DIRS], const pl_tex output[NUM_DIRS],
+                       bool last)
 {
+    const pl_tex unchecked[NUM_DIRS] = { field[FWD], field[BWD] };
+    for (enum dir d = 0; d < NUM_DIRS; d++) {
+        pl_tex filled_out = NULL;
+        if (!last) {
+            const int fw = output[d]->params.w, fh = output[d]->params.h;
+            filled_out = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
+            if (!filled_out)
+                return false;
+        }
+
+        PL_ARRAY_APPEND(obj, obj->stages, (struct stage) {
+            .pass       = motion_check_pass,
+            .dir        = d,
+            .level      = level,
+            .input      = unchecked[d],
+            .output     = output[d],
+            .other      = unchecked[!d],
+            .parent     = parent[d],
+            .filled_in  = parent[d] ? filled[d] : NULL,
+            .filled_out = filled_out,
+        });
+
+        field[d] = output[d];
+        filled[d] = filled_out;
+    }
+
+    return true;
+}
+
+static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
+                                int w, int h, int levels,
+                                pl_tex flow[NUM_DIRS], pl_tex filled[NUM_DIRS])
+{
+    const bool refined = obj->params.block_size_fine < obj->params.block_size_coarse;
+
     // The search covers the trailing partial blocks as well
     const int bs = obj->params.block_size_coarse;
     const int fw = PL_DIV_UP(w, bs), fh = PL_DIV_UP(h, bs);
-    pl_tex_pyramid raw[NUM_DIRS], coarse[NUM_DIRS];
+    pl_tex_pyramid raw[NUM_DIRS], smoothed[NUM_DIRS], coarse[NUM_DIRS];
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         if (!pyramid_create(gpu, obj, &raw[d], levels, fw, fh, PL_FMT_FLOAT, 2, 16) ||
-            !pyramid_create(gpu, obj, &coarse[d], levels, fw, fh, PL_FMT_FLOAT, 2, 16))
+            !pyramid_create(gpu, obj, &smoothed[d], levels, fw, fh, PL_FMT_FLOAT, 2, 16) ||
+            !pyramid_create(gpu, obj, &coarse[d], levels, fw, fh, PL_FMT_FLOAT, 4, 16))
             return false;
     }
 
-    // Both directions level by level, the forward one first: the temporal
-    // prior of the backward search reads the smoothed forward field of the
-    // same level, and that of the forward search the backward field of the
-    // previous frame pair. Each level is seeded by the smoothed field above it.
+    // Both directions level by level, each seeded by the checked field above
+    // it. The temporal prior of the forward search is the checked backward
+    // field of the previous frame pair, and that of the backward search the
+    // smoothed forward field of the same level, as the check needs both.
     for (int i = levels - 1; i >= 0; i--) {
+        const pl_tex prior[NUM_DIRS] = { coarse[BWD].elem[i], smoothed[FWD].elem[i] };
+        const pl_tex parent[NUM_DIRS] = { flow[FWD], flow[BWD] };
+        const pl_tex checked[NUM_DIRS] = { coarse[FWD].elem[i], coarse[BWD].elem[i] };
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             struct stage *search = add_stage(obj, d, i, &flow[d], motion_search_pass,
                                              raw[d].elem[i]);
-            search->other = coarse[!d].elem[i];
-            add_stage(obj, d, i, &flow[d], motion_smooth_pass, coarse[d].elem[i]);
+            search->other = prior[d];
+            add_stage(obj, d, i, &flow[d], motion_smooth_pass, smoothed[d].elem[i]);
         }
+
+        if (!add_checks(gpu, obj, i, flow, parent, filled, checked, i == 0 && !refined))
+            return false;
 
         if (i == levels - 1) {
             for (enum dir d = 0; d < NUM_DIRS; d++)
@@ -2300,9 +2471,10 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = fmt->caps & PL_FMT_CAP_STORABLE,
     );
 
-    // The latest field of each direction, that the next stages start from
-    pl_tex field[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, w, h, levels, field))
+    // The latest field of each direction, that the next stages start from,
+    // and how much of the latest checked one was filled in
+    pl_tex field[NUM_DIRS] = {0}, filled[NUM_DIRS] = {0};
+    if (!motion_setup_search(gpu, obj, w, h, levels, field, filled))
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
