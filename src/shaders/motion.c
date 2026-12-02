@@ -71,8 +71,7 @@ struct stage {
 
     // Only for the inline fill, see `motion_fill_inline`
     pl_tex parent;  // filled field that `input` was refined from, or NULL
-    pl_tex tmp_in;  // extra side-data carrying information about the fill
-    pl_tex tmp_out; // or NULL, for the final field
+    bool is_last;   // writes the final field
     int block_size;  // pixels of `level` per vector of `input`
     int parent_size; // the same for `parent`
 
@@ -1741,7 +1740,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int bs = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
-    const bool is_last    = s->tmp_out == NULL;
+    const bool is_last    = s->is_last;
 
     // Each parent vector covers `blocks` x `blocks` vectors, and is scaled by
     // `scale`: the coarse levels are filled from the level above, the refined
@@ -1759,13 +1758,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ident_t flow = bind_tex(sh, "flow", s->input);
     ident_t other = bind_tex(sh, "other", s->other);
     ident_t out = bind_img(sh, "flow_out", s->output);
-    ident_t parent = NULL_IDENT, tmp_in = NULL_IDENT, tmp_out = NULL_IDENT;
-    if (has_parent) {
-        parent = bind_tex(sh, "parent", s->parent);
-        tmp_in = bind_tex(sh, "tmp_in", s->tmp_in);
-    }
-    if (!is_last)
-        tmp_out = bind_img(sh, "tmp_out", s->tmp_out);
+    ident_t parent = has_parent ? bind_tex(sh, "parent", s->parent) : NULL_IDENT;
 
     // clang-format off
 #pragma GLSL /* motion_fill_inline */                                           \
@@ -1801,18 +1794,21 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             /* filled in from the same content, whether right or not.        */ \
             ivec2 pgrid = ivec2(${const int: pw}, ${const int: ph});            \
             ivec2 pblk = min(blk / ${const int: blocks}, pgrid - 1);            \
-            filled = texelFetch($tmp_in, pblk, 0).x;                            \
-            conf = mix(conf, min(conf, texelFetch($parent, pblk, 0).z), filled);\
+            vec4 best = texelFetch($parent, pblk, 0);                           \
+                                                                                \
+            /* Filling in a vector lowers its confidence more than its       */ \
+            /* visibility, so the gap says how far it was filled in.         */ \
+            filled = clamp(1.0 - best.z / max(best.w, 1e-3), 0.0, 1.0);        \
+            conf = mix(conf, min(conf, best.z), filled);                        \
                                                                                 \
             /* The vector around the parent that is most visible as found,   */ \
             /* rather than filled in. The parent itself wins ties.           */ \
-            vec4 best = texelFetch($parent, pblk, 0);                           \
-            float best_found = best.w * (1.0 - filled);                         \
+            float best_found = min(best.z, best.w);                             \
             for (int k = 0; k < 9; k++) {                                       \
                 ivec2 p = clamp(pblk + ivec2(k % 3, k / 3) - 1, ivec2(0),       \
                                 pgrid - 1);                                     \
                 vec4 pv = texelFetch($parent, p, 0);                            \
-                float f = pv.w * (1.0 - texelFetch($tmp_in, p, 0).x);           \
+                float f = min(pv.z, pv.w);                                      \
                 if (f > best_found) {                                           \
                     best = pv;                                                  \
                     best_found = f;                                             \
@@ -1825,7 +1821,6 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
                 float wp = best_vis * (1.0 - vis);                              \
                 float fr = wp / (vis + wp);                                     \
                 conf = mix(conf, min(conf, best.z), fr);                        \
-                filled = max(filled, fr);                                       \
                 mv = (vis * mv + wp * best.xy) / (vis + wp);                    \
                 vis = (vis * vis + wp * best_vis) / (vis + wp);                 \
             }                                                                   \
@@ -1836,7 +1831,6 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             imageStore($out, blk, vec4(mv, conf, found));                       \
         @} else {                                                               \
             imageStore($out, blk, vec4(mv, conf, vis));                         \
-            imageStore($tmp_out, blk, vec4(filled, 0.0, 0.0, 0.0));             \
         @}                                                                      \
     }
     // clang-format on
@@ -2075,24 +2069,14 @@ static bool add_inline_fill(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
                             pl_tex other, pl_tex parent, pl_tex *tmp,
                             pl_tex output, bool is_last)
 {
-    pl_tex tmp_out = NULL;
-    if (!is_last) {
-        const int fw = output->params.w, fh = output->params.h;
-        tmp_out = field_create(gpu, obj, fw, fh, PL_FMT_UNORM, 1, 8);
-        if (!tmp_out)
-            return false;
-    }
-
     ADD_STAGE(obj, field, motion_fill_inline, d, output,
         .level      = level,
         .other      = other,
         .parent     = parent,
-        .tmp_in     = parent ? *tmp : NULL,
-        .tmp_out    = tmp_out,
+        .is_last    = is_last,
         .block_size = bs,
         .parent_size = pbs,
     );
-    *tmp = tmp_out;
     return true;
 }
 
