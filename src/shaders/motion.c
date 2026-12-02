@@ -75,6 +75,10 @@ struct stage {
     pl_tex tmp_out; // or NULL, for the final field
     int block_size;  // pixels of `level` per vector of `input`
     int parent_size; // the same for `parent`
+
+    // Only for the motion search, see `motion_plan`
+    int radius;     // search radius, in pixels of `level`
+    int bpgx, bpgy; // dimensions of the tile of blocks of each work group
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -334,21 +338,6 @@ static struct motion_seeds motion_seeds_plan(bool has_parent, bool has_prior)
     return seeds;
 }
 
-// Constants that will be used for motion estimation. Varies depending on
-// device capabilities and user selected parameters.
-struct motion_geometry {
-    int block_size;    // dimensions of square block size
-    int radius;        // search radius, in pixels of the current image pyramid
-                       // level
-    int bpgx, bpgy;    // dimensions of tile
-    int threads_block; // threads per block in the tile
-    bool subpixel;     // refine the vectors to a fraction of a pixel
-    bool zero_mean;    // compare the blocks without their means
-
-    // The seed candidates every block of this level scores before searching.
-    struct motion_seeds seeds;
-};
-
 // The size and stride of the various contents of shared memory that a motion
 // search shader will use.
 // "Window" will be used to refer to all of the pixels that are possible
@@ -427,19 +416,23 @@ static void cand_fill(int radius, int *out)
     pl_assert(!out[0] && !out[1]); // first element of `out` is (0,0)
 }
 
-// Selects an appropriate shader geometry (grid and workgroup dimensions) for
-// the motion estimation. Iteratively reduces the tile size that each workgroup
-// will process until a size is found that fits in shared memory. `coarsest`
-// selects the search radius of the coarsest pyramid level.
+// Selects the search radius and the tile size of the motion search stage `s`,
+// out of `levels`. Iteratively reduces the tile size that each workgroup will
+// process until a size is found that fits in shared memory.
 static bool motion_plan(pl_gpu gpu,
                         const struct pl_motion_estimate_params *params,
-                        bool coarsest, struct motion_seeds seeds,
-                        bool subpixel, bool zero_mean, int grid_w, int grid_h,
-                        struct motion_geometry *out)
+                        int levels, bool has_parent, struct stage *s)
 {
+    // See `motion_search_pass`. The prior may be missing when it runs, which
+    // only takes less shared memory.
+    const bool top = s->level == levels - 1;
+    const bool base = s->level == 0;
+    const struct motion_seeds seeds = motion_seeds_plan(has_parent, true);
+    const int grid_w = s->output->params.w, grid_h = s->output->params.h;
+
     const int block_size = params->block_size_coarse;
-    const int radius = coarsest ? params->search_radius_coarse
-                                : params->search_radius_fine;
+    const int radius = top && !base ? params->search_radius_coarse
+                                    : params->search_radius_fine;
     const int ncand = PL_SQUARE(2 * radius + 1);
     const int max_group = gpu->glsl.max_group_threads;
     const int max_x =
@@ -455,7 +448,7 @@ static bool motion_plan(pl_gpu gpu,
 
     while (bpgx > 1 || bpgy > 1) {
         const struct motion_shmem_layout shmem = motion_compute_shmem_layout(
-            block_size, radius, bpgx, bpgy, seeds.num, subpixel, zero_mean);
+            block_size, radius, bpgx, bpgy, seeds.num, base, top);
 
         if (bpgx * bpgy * threads_block <= max_threads &&
             shmem.size <= gpu->glsl.max_shmem_size)
@@ -468,7 +461,7 @@ static bool motion_plan(pl_gpu gpu,
     }
 
     const struct motion_shmem_layout shmem = motion_compute_shmem_layout(
-        block_size, radius, bpgx, bpgy, seeds.num, subpixel, zero_mean);
+        block_size, radius, bpgx, bpgy, seeds.num, base, top);
 
     if (bpgx * bpgy * threads_block > max_threads) {
         PL_ERR(gpu,
@@ -487,17 +480,9 @@ static bool motion_plan(pl_gpu gpu,
         return false;
     }
 
-    *out = (struct motion_geometry) {
-        .block_size = block_size,
-        .radius = radius,
-        .bpgx = bpgx,
-        .bpgy = bpgy,
-        .threads_block = threads_block,
-        .subpixel = subpixel,
-        .zero_mean = zero_mean,
-        .seeds = seeds,
-    };
-
+    s->radius = radius;
+    s->bpgx = bpgx;
+    s->bpgy = bpgy;
     return true;
 }
 
@@ -959,8 +944,8 @@ static bool motion_gain_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
 static void cand_lut_fill(void *data, const struct sh_lut_params *params)
 {
-    const struct motion_geometry *geom = params->priv;
-    cand_fill(geom->radius, data);
+    const struct stage *s = params->priv;
+    cand_fill(s->radius, data);
 }
 
 enum motion_prior {
@@ -1008,34 +993,28 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const bool use_prior = prior_kind != MOTION_PRIOR_SAME || obj->valid;
     pl_tex prior_tex = use_prior ? s->other : NULL;
 
-    struct motion_geometry geometry;
-    if (!motion_plan(gpu, &obj->params, coarsest,
-                     motion_seeds_plan(parent_tex != NULL, prior_tex != NULL),
-                     base, top, out_tex->params.w, out_tex->params.h,
-                     &geometry))
-        return false;
+    const struct motion_seeds seeds =
+        motion_seeds_plan(parent_tex != NULL, prior_tex != NULL);
 
-    const struct motion_geometry *geom = &geometry;
-    const int bs      = geom->block_size;
-    const int r       = geom->radius;
-    const int bpgx    = geom->bpgx, bpgy = geom->bpgy;
+    const int bs      = obj->params.block_size_coarse;
+    const int r       = s->radius;
+    const int bpgx    = s->bpgx, bpgy = s->bpgy;
     const int bpg     = bpgx * bpgy;
-    const int tpb     = geom->threads_block;
-    const int threads = bpg * tpb;
     const int ncand   = PL_SQUARE(2 * r + 1);
-    const int nseed = geom->seeds.num;
-    const bool subpixel = geom->subpixel;
-    const int wr = r + subpixel; // radius of the search window
+    const int max_threads = PL_MIN(gpu->glsl.max_group_threads,
+                                   gpu->glsl.max_group_size[0]);
+    const int tpb     = PL_MIN(ncand, max_threads);
+    const int threads = bpg * tpb;
+    const int nseed = seeds.num;
+    const int wr = r + base; // radius of the search window
 
     // Total size of tile.
     const int ref_w = bpgx * bs, ref_h = bpgy * bs;
 
-    const bool zero_mean = geom->zero_mean;
     const float block_px = bs * bs;
 
     const struct motion_shmem_layout shmem =
-        motion_compute_shmem_layout(bs, r, bpgx, bpgy, nseed, subpixel,
-                                    zero_mean);
+        motion_compute_shmem_layout(bs, r, bpgx, bpgy, nseed, base, top);
     const int win = shmem.win;
     const int win_stride = shmem.win_stride;
     const int block_stride = shmem.block_stride;
@@ -1071,7 +1050,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         .width    = ncand,
         .comps    = 2,
         .fill     = cand_lut_fill,
-        .priv     = (void *) geom,
+        .priv     = (void *) s,
     ));
 
     if (!cand) {
@@ -1092,9 +1071,9 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const bool has_parent = parent_tex != NULL;
     const int parent_w = has_parent ? parent_tex->params.w : 0;
     const int parent_h = has_parent ? parent_tex->params.h : 0;
-    const int rank_parent = geom->seeds.rank[MOTION_SEED_PARENT];
-    const int rank_x = geom->seeds.rank[MOTION_SEED_PARENT_X];
-    const int rank_y = geom->seeds.rank[MOTION_SEED_PARENT_Y];
+    const int rank_parent = seeds.rank[MOTION_SEED_PARENT];
+    const int rank_x = seeds.rank[MOTION_SEED_PARENT_X];
+    const int rank_y = seeds.rank[MOTION_SEED_PARENT_Y];
     ident_t parent = NULL_IDENT;
     if (has_parent) {
         parent = bind_tex(sh, "parent", parent_tex);
@@ -1107,7 +1086,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const bool has_prior = prior_tex != NULL;
     const int prior_w = has_prior ? prior_tex->params.w : 0;
     const int prior_h = has_prior ? prior_tex->params.h : 0;
-    const int rank_prior = geom->seeds.rank[MOTION_SEED_PRIOR];
+    const int rank_prior = seeds.rank[MOTION_SEED_PRIOR];
     const bool prior_neg = prior_kind != MOTION_PRIOR_SAME;
     const bool prior_inv = prior_kind == MOTION_PRIOR_INVERT;
     const float fbs = bs;
@@ -1124,7 +1103,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     if (nseed > 1) {
         sh_partial_sums(sh, PL_VAR_UINT, 0x1, bpg, parts, nseed, &put_sum2,
                         &total_sum2);
-        if (zero_mean) {
+        if (top) {
             sh_partial_sums(sh, PL_VAR_SINT, 0x1, bpg, parts, nseed, &put_sum,
                             &total_sum);
         }
@@ -1144,7 +1123,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     shared uint best_cost[${const int: bpg}];                                   \
     /* Deterministic tie breaking rank. */                                      \
     shared uint best_rank[${const int: bpg}];                                   \
-    @if (subpixel) {                                                            \
+    @if (base) {                                                                \
         /* Cost one pixel before and after the winner of each block, on x and   \
          * then on y. */                                                        \
         shared uint near_cost[${const int: 4 * bpg}];                           \
@@ -1232,7 +1211,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                 sum += diff;                                                    \
             }                                                                   \
         }                                                                       \
-        @if (zero_mean)                                                         \
+        @if (top)                                                               \
             ssd = zero_mean_ssd(ssd, sum);                                      \
         return ssd;                                                             \
     }                                                                           \
@@ -1303,7 +1282,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         if (c0 < ${const int: parts}) {                                         \
             for (int i = 0; i < ${const int: nseed}; i++) {                     \
                 $put_sum2(b, c0, i, psum2[i]);                                  \
-                @if (zero_mean)                                                 \
+                @if (top)                                                       \
                     $put_sum(b, c0, i, psum[i]);                                \
             }                                                                   \
         }                                                                       \
@@ -1331,7 +1310,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         uint best_ssd = 0xFFFFFFFFu;                                            \
         for (int i = 0; i < ${const int: nseed}; i++) {                         \
             uint ssd = $total_sum2(b, i);                                       \
-            @if (zero_mean)                                                     \
+            @if (top)                                                           \
                 ssd = zero_mean_ssd(ssd, $total_sum(b, i));                     \
             if (ssd < best_ssd) {                                               \
                 best_ssd = ssd;                                                 \
@@ -1381,7 +1360,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         atomicMin(best_rank[b], rank);                                          \
     barrier();                                                                  \
     ivec2 winner = $cand(int(best_rank[b]));                                    \
-    @if (subpixel) {                                                            \
+    @if (base) {                                                                \
         for (int i = c0; i < 4; i += ${const int: tpb}) {                       \
             ivec2 adj = winner;                                                 \
             adj[i / 2] += 2 * (i % 2) - 1;                                      \
@@ -1393,7 +1372,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         blk.y < ${const int: grid_h})                                           \
     {                                                                           \
         vec2 mv = vec2(seed + winner);                                          \
-        @if (subpixel) {                                                        \
+        @if (base) {                                                            \
             /* Move to the vertex of the parabola through the cost of the       \
              * winner and of its two neighbours, separately for each axis. It   \
              * is within half a pixel if the winner is the lowest of the three, \
@@ -2146,10 +2125,14 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
             // We can't use the filled forwards vectors because the fill pass
             // depends on both directions being available.
             const pl_tex prior = d == FWD ? coarse[BWD].elem[i] : smoothed[FWD].elem[i];
-            ADD_STAGE(obj, &flow[d], motion_search_pass, d, raw[d].elem[i],
+            struct stage search = {
+                motion_search_pass, d, raw[d].elem[i],
                 .level = i,
                 .other = prior,
-            );
+            };
+            if (!motion_plan(gpu, &obj->params, levels, flow[d] != NULL, &search))
+                return false;
+            add_stage(obj, &flow[d], search);
 
             ADD_STAGE(obj, &flow[d], motion_smooth_pass, d, smoothed[d].elem[i],
                 .level = i,
