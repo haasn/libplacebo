@@ -78,6 +78,9 @@ struct stage {
     // Only for the motion search, see `motion_plan`
     int radius;     // search radius, in pixels of `level`
     int bpgx, bpgy; // dimensions of the tile of blocks of each work group
+
+    // Only for the inpainting, see `motion_inpaint`
+    pl_tex_pyramid pyramid; // most visible vectors of the blocks of each level
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -284,6 +287,16 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Round trip distance, in pixels, at which `motion_fill_inline` keeps
 // 1/e of its confidence in a vector.
 #define MOTION_FILL_INLINE_FALLOFF 4.0f
+
+// Number of levels of blocks that `motion_inpaint` takes the vectors of
+// occluded content from, the largest being 2^MOTION_INPAINT_LEVELS flow
+// texels across.
+#define MOTION_INPAINT_LEVELS 7
+
+// Distance, in flow texels, over which a vector to fill in with counts as
+// 1/e as visible: the further it comes from, the more visible it must be to
+// win, and the less of it is mixed in.
+#define MOTION_INPAINT_FALLOFF 16.0f
 
 // Total number of bins considered when creating the histogram of global
 // motion. NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
@@ -678,7 +691,8 @@ static bool params_eq(const struct pl_motion_estimate_params *a,
            a->block_size_fine == b->block_size_fine &&
            a->pyramid_levels == b->pyramid_levels &&
            a->search_radius_coarse == b->search_radius_coarse &&
-           a->search_radius_fine == b->search_radius_fine;
+           a->search_radius_fine == b->search_radius_fine &&
+           a->inpaint_threshold == b->inpaint_threshold;
 }
 
 static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
@@ -755,6 +769,11 @@ static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
 
     if (params->search_radius_coarse > 64 || params->search_radius_fine > 64) {
         PL_ERR(gpu, "pl_motion_estimate: search radii must be <= 64!");
+        return false;
+    }
+
+    if (!(params->inpaint_threshold >= 0.0f && params->inpaint_threshold <= 1.0f)) {
+        PL_ERR(gpu, "pl_motion_estimate: inpaint_threshold must be in [0, 1]!");
         return false;
     }
 
@@ -2010,6 +2029,153 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     ));
 }
 
+// 2x2 reduction pass for `motion_inpaint`
+static bool motion_inpaint_reduce(pl_dispatch dispatch,
+                                  struct sh_motion_obj *obj,
+                                  const struct stage *s)
+{
+    const int in_w  = s->input->params.w,  in_h  = s->input->params.h;
+    const int out_w = s->output->params.w, out_h = s->output->params.h;
+
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion inpaint reduce (%dx%d)",
+                              out_w, out_h);
+    if (!sh)
+        return false;
+
+    ident_t in  = bind_tex(sh, "inpaint_in",  s->input);
+    ident_t out = bind_img(sh, "inpaint_out", s->output);
+
+    // clang-format off
+#pragma GLSL /* motion_inpaint_reduce */                                        \
+    const ivec2 out_size = ivec2(${const int: out_w}, ${const int: out_h});     \
+    const ivec2 in_size  = ivec2(${const int: in_w},  ${const int: in_h});      \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    if (all(lessThan(blk, out_size))) {                                         \
+        vec4 best = vec4(0.0, 0.0, 0.0, -1.0);                                  \
+        float least = 1.0;                                                      \
+        for (int j = 0; j < 4; j++) {                                           \
+            ivec2 pos = 2 * blk + ivec2(j & 1, j >> 1);                         \
+            vec4 f = texelFetch($in, min(pos, in_size - ivec2(1)), 0);          \
+            least = min(least, f.w);                                            \
+            if (f.w > best.w)                                                   \
+                best = f;                                                       \
+        }                                                                       \
+        imageStore($out, blk, vec4(best.xy, least, best.w));                    \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = out_w,
+        .height = out_h,
+    ));
+}
+
+// Fills in low-visibility vectors from their high-visibility neighbours.
+static bool motion_inpaint(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                           const struct stage *s)
+{
+    const pl_tex base_tex = s->pyramid.elem[0];
+    const int out_w = s->input->params.w, out_h = s->input->params.h;
+    const int grid_w = base_tex->params.w, grid_h = base_tex->params.h;
+    const float thresh = obj->params.inpaint_threshold;
+    const int top = s->pyramid.num - 1;
+
+    pl_shader sh = pass_begin(dispatch, 16, 16, 0,
+                              "motion inpaint (%dx%d)", out_w, out_h);
+    if (!sh)
+        return false;
+
+    ident_t flow_in  = bind_tex(sh, "flow_in",  s->input);
+    ident_t flow_out = bind_img(sh, "flow_out", s->output);
+    ident_t base     = bind_tex(sh, "inpaint_base", base_tex);
+
+    // One thread per 2x2 texels, which share the blocks they are filled from
+    // clang-format off
+#pragma GLSL /* motion_inpaint */                                               \
+    const ivec2 grid_size = ivec2(${const int: grid_w}, ${const int: grid_h});  \
+    const float thresh = ${const float: thresh};                                \
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);                                \
+    vec2 fill_mv = vec2(0.0), mv_i;                                             \
+    float fill_vis = 0.0, vis_i, near_i;                                        \
+    bool inside = all(lessThan(blk, grid_size));                                \
+    if (inside && texelFetch($base, blk, 0).z < thresh) {
+    // clang-format on
+
+    for (int i = top; i >= 0; i--) {
+        pl_tex lvl_tex = s->pyramid.elem[i];
+        ident_t lvl = i ? bind_tex(sh, "inpaint", lvl_tex) : base;
+        ident_t vis_quad = i ? sh_tex_quad(sh, 0x8, lvl, &lvl_tex->params)
+                             : NULL_IDENT;
+        const int lvl_w = lvl_tex->params.w, lvl_h = lvl_tex->params.h;
+        // The blocks of level `i` span 2^(i + 1) texels
+        const float falloff = expf(-(float) (2 << i) / MOTION_INPAINT_FALLOFF);
+
+        // clang-format off
+#pragma GLSL /* motion_inpaint */                                               \
+        {                                                                       \
+            ivec2 lmax = ivec2(${const int: lvl_w - 1},                         \
+                               ${const int: lvl_h - 1});                        \
+            @if (i > 0) {                                                       \
+            vec2 q = (vec2(blk) + 0.5) * ${const float: 1.0f / (1 << i)} - 0.5; \
+            ivec2 q0 = ivec2(floor(q));                                         \
+            vec2 f = q - vec2(q0);                                              \
+            vec4 vq = $vis_quad(q0);                                            \
+            vec4 wq = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)                      \
+                    * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y) * (vq + 1e-3);       \
+            int best = 0;                                                       \
+            for (int j = 1; j < 4; j++) {                                       \
+                if (wq[j] > wq[best])                                           \
+                    best = j;                                                   \
+            }                                                                   \
+            ivec2 p = clamp(q0 + ivec2(best & 1, best >> 1), ivec2(0), lmax);   \
+            vis_i = vq[best];                                                   \
+            @} else {                                                           \
+            ivec2 p = min(blk, lmax);                                           \
+            vis_i = texelFetch($lvl, p, 0).w;                                   \
+            @}                                                                  \
+            mv_i = texelFetch($lvl, p, 0).xy;                                   \
+            near_i = vis_i * ${const float: falloff};                           \
+        }                                                                       \
+        @if (i == top) {                                                        \
+            fill_mv = mv_i;                                                     \
+            fill_vis = near_i;                                                  \
+        @} else {                                                               \
+            if (vis_i < thresh && fill_vis > near_i) {                          \
+                fill_mv = (near_i * mv_i + fill_vis * fill_mv)                  \
+                        / (near_i + fill_vis);                                  \
+            } else {                                                            \
+                fill_mv = mv_i;                                                 \
+                fill_vis = near_i;                                              \
+            }                                                                   \
+        @}
+        // clang-format on
+    }
+
+    // clang-format off
+#pragma GLSL /* motion_inpaint */                                               \
+    }                                                                           \
+    for (int j = 0; inside && j < 4; j++) {                                     \
+        ivec2 c = 2 * blk + ivec2(j & 1, j >> 1);                               \
+        if (any(greaterThanEqual(c, ivec2(${const int: out_w},                  \
+                                          ${const int: out_h}))))               \
+            continue;                                                           \
+        vec4 res = texelFetch($flow_in, c, 0);                                  \
+        float vis = res.w;                                                      \
+        if (vis < thresh && fill_vis > vis)                                     \
+            res.xy = (vis * res.xy + fill_vis * fill_mv) / (vis + fill_vis);    \
+        imageStore($flow_out, c, res);                                          \
+    }
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = grid_w,
+        .height = grid_h,
+    ));
+}
+
 // Allocate a new texture pyramid owned by the state object, or {0} on failure
 static pl_tex_pyramid
 pyramid_create(pl_gpu gpu, struct sh_motion_obj *obj, int levels, int w, int h,
@@ -2076,6 +2242,31 @@ static void add_inline_fill(struct sh_motion_obj *obj, enum dir d, int level,
         .block_size = bs,
         .parent_size = pbs,
     );
+}
+
+static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
+                        pl_tex *field)
+{
+    const int fw = PL_DIV_UP((*field)->params.w, 2);
+    const int fh = PL_DIV_UP((*field)->params.h, 2);
+    const int levels = PL_MIN(MOTION_INPAINT_LEVELS,
+                              pl_pyramid_max_levels(fw, fh));
+    const pl_tex_pyramid pyramid = pyramid_create(gpu, obj, levels, fw, fh,
+                                                  PL_FMT_FLOAT, 4, 16);
+    if (!pyramid.num)
+        return false;
+
+    pl_tex reduced = *field;
+    for (int i = 0; i < levels; i++)
+        ADD_STAGE(obj, &reduced, motion_inpaint_reduce, d, pyramid.elem[i]);
+
+    const int ow = (*field)->params.w, oh = (*field)->params.h;
+    pl_tex output = field_create(gpu, obj, ow, oh, PL_FMT_FLOAT, 4, 16);
+    if (!output)
+        return false;
+
+    ADD_STAGE(obj, field, motion_inpaint, d, output, .pyramid = pyramid);
+    return true;
 }
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
@@ -2218,6 +2409,11 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
     if (!motion_setup_refine(gpu, obj, w, h, field))
         goto error;
+
+    for (enum dir d = 0; params->inpaint_threshold > 0.0f && d < NUM_DIRS; d++) {
+        if (!add_inpaint(gpu, obj, d, &field[d]))
+            goto error;
+    }
 
     for (enum dir d = 0; d < NUM_DIRS; d++)
         obj->dir[d].output = field[d];

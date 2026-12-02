@@ -66,6 +66,10 @@ struct pl_motion_estimate_params {
     // level to detect large motion. If `pyramid_levels` == 1, we use `search_radius_fine` on the only image pyramid level.
     int search_radius_coarse;
     int search_radius_fine;
+
+    // If nonzero, vectors whose visibility is below this threshold are blended
+    // with those of more visible content around them. Valid range is [0,1].
+    float inpaint_threshold;
 };
 
 #define PL_MOTION_ESTIMATE_DEFAULTS                                            \
@@ -73,7 +77,8 @@ struct pl_motion_estimate_params {
     .block_size_fine        = 1,                                               \
     .pyramid_levels         = 0,                                               \
     .search_radius_coarse   = 4,                                               \
-    .search_radius_fine     = 1,
+    .search_radius_fine     = 1,                                               \
+    .inpaint_threshold      = 0.35,
 
 #define pl_motion_estimate_params(...)                                         \
     (&(struct pl_motion_estimate_params) {                                     \
