@@ -3202,18 +3202,29 @@ bool pl_shader_frame_interp(pl_shader sh,
     // `pl_shader_frame_interp` documentation
     switch (params->algo) {
     case PL_FRAME_INTERP_GLOBAL_MOTION:
-        return frame_interp_global(sh, input, &out_color, params);
-    case PL_FRAME_INTERP_VISUALIZE:
-        return frame_interp_visualize(sh, input, &out_color);
-    case PL_FRAME_INTERP_QUALITY:
-        return frame_interp_map(sh, input, 2, "flow quality", &out_color);
-    case PL_FRAME_INTERP_OCCLUSION:
-        return frame_interp_map(sh, input, 3, "occlusion", &out_color);
-    case PL_FRAME_INTERP_GATHER:
-        return frame_interp_gather(sh, input, &out_color, params);
-    case PL_FRAME_INTERP_ALGO_COUNT:
+        ok = frame_interp_global(sh, input, &out_color, params);
         break;
+    case PL_FRAME_INTERP_VISUALIZE:
+        ok = frame_interp_visualize(sh, input, &out_color);
+        break;
+    case PL_FRAME_INTERP_QUALITY:
+        ok = frame_interp_map(sh, input, 2, "flow quality", &out_color);
+        break;
+    case PL_FRAME_INTERP_OCCLUSION:
+        ok = frame_interp_map(sh, input, 3, "occlusion", &out_color);
+        break;
+    case PL_FRAME_INTERP_GATHER:
+        ok = frame_interp_gather(sh, input, &out_color, params);
+        break;
+    case PL_FRAME_INTERP_ALGO_COUNT:
+        pl_unreachable(); // rejected above
     }
 
-    pl_unreachable(); // rejected above
+    if (!ok)
+        return false;
+
+    if (input->a.repr.alpha == PL_ALPHA_NONE && input->b.repr.alpha == PL_ALPHA_NONE)
+        GLSL("color.a = 1.0; \n");
+
+    return ok;
 }
