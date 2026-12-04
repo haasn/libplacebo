@@ -409,7 +409,7 @@ ${vecType: comp_mask} tmp = color.${swizzle: comp_mask};
 Lines beginning with `@` are not included in the GLSL as-is, but instead parsed
 as macro directives, to control the code flow inside the macro expansion:
 
-#### @if / @else
+#### @if / @else if / @else
 
 Standard-purpose conditional. Example:
 
@@ -417,8 +417,10 @@ Standard-purpose conditional. Example:
 float alpha = ...;
 @if (repr.alpha == PL_ALPHA_INDEPENDENT)
     color.a *= alpha;
-@else
+@else if (repr.alpha == PL_ALPHA_PREMULTIPLIED)
     color.rgba *= alpha;
+@else
+    color.a = 1.0;
 ```
 
 The condition is evaluated outside the macro (in the enclosing scope) and

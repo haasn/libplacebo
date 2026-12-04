@@ -170,6 +170,16 @@ class IfCond(BlockStart):
     def render(self):
         return self.add_brace(f'if ({self.cond})')
 
+# Represents an @else if
+class ElseIf(IfCond):
+    def __init__(self, cond, closing, **kwargs):
+        super().__init__(cond, **kwargs)
+        self.closing = closing
+
+    def render(self):
+        text = '} else ' if self.closing else 'else '
+        return text + super().render()
+
 # Represents an @else
 class Else(BlockStart):
     def __init__(self, closing, **kwargs):
@@ -242,6 +252,14 @@ PATTERN_IF  = re.compile(flags=re.VERBOSE, pattern=r'''
 (?P<multiline>{)?\s*            # optional trailing {
 $''')
 
+PATTERN_ELSEIF = re.compile(flags=re.VERBOSE, pattern=r'''
+@\s*(?P<closing>})?\s*          # optional leading }
+else\s+if\s*                    # 'else if'
+(?P<inner>@)?                   # optional leading @
+\((?P<cond>.+)\)\s*             # (condition)
+(?P<multiline>{)?\s*            # optional trailing {
+$''')
+
 PATTERN_ELSE = re.compile(flags=re.VERBOSE, pattern=r'''
 @\s*(?P<closing>})?\s*          # optional leading }
 else\s*                         # 'else'
@@ -272,6 +290,7 @@ PATTERN_BRACE   = r'@\s*}\s*$'
 
 PARSERS = {
     PATTERN_IF:         lambda r, **kw: IfCond(r['cond'], inner=r['inner'], multiline=r['multiline'], **kw),
+    PATTERN_ELSEIF:     lambda r, **kw: ElseIf(r['cond'], closing=r['closing'], inner=r['inner'], multiline=r['multiline'], **kw),
     PATTERN_ELSE:       lambda r, **kw: Else(closing=r['closing'], multiline=r['multiline'], **kw),
     PATTERN_FOR:        lambda r, **kw: ForLoop(r['var'], r['op'], r['bound'], multiline=r['multiline'], **kw),
     PATTERN_SWITCH:     lambda r, **kw: Switch(r['expr'], **kw),
