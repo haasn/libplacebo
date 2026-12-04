@@ -265,6 +265,10 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 #define MOTION_BPGX 1
 #define MOTION_BPGY 7
 
+// `motion_search_pass` skips blocks with fewer than this fraction (1 / N)
+// of its pixels landing inside the frame.
+#define MOTION_SEARCH_MIN_INSIDE 4
+
 // Relative change in brightness between two frames below which
 // `motion_gain_pass` reports none. Compensating a change this small breaks
 // more exact matches of unchanged content than it fixes.
@@ -1210,13 +1214,23 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         return ssd - min(ssd, uint(dc));                                        \
     }                                                                           \
                                                                                 \
+    /* Whether each pixel of the 2x2 quad at `p` is outside of the frame */     \
+    ivec4 outside_quad(ivec2 p) {                                               \
+        const uvec2 size = uvec2(${const uint: tex_w}, ${const uint: tex_h});   \
+        uvec4 x = uvec4(p.xxxx + ivec4(0, 1, 0, 1));                            \
+        uvec4 y = uvec4(p.yyyy + ivec4(0, 0, 1, 1));                            \
+        return ivec4(greaterThanEqual(x, uvec4(size.x))) |                      \
+               ivec4(greaterThanEqual(y, uvec4(size.y)));                       \
+    }                                                                           \
+                                                                                \
     /* Sum of squared differences between reference block `b` and the block     \
      * at `offset` within its search window in shared memory. */                \
     uint window_ssd(int b, ivec2 offset) {                                      \
+        const int bs2 = ${const int: bs * bs};                                  \
         int bx = b % ${const int: bpgx};                                        \
         int by = b / ${const int: bpgx};                                        \
         uint ssd = 0u;                                                          \
-        int sum = 0;                                                            \
+        int sum = 0, n = 0;                                                     \
         for (int i = 0; i < ${const int: bs}; i++) {                            \
             int ref_row = (by * ${const int: bs} + i) * ${const int: ref_w}     \
                         + bx * ${const int: bs};                                \
@@ -1224,10 +1238,22 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                         + (offset.y + i) * ${const int: win_stride}             \
                         + offset.x;                                             \
             for (int j = 0; j < ${const int: bs}; j++) {                        \
-                int diff = sRef[ref_row + j] - sTgt[tgt_row + j];               \
+                int t = sTgt[tgt_row + j];                                      \
+                int inside = int(t >= 0);                                       \
+                int diff = (sRef[ref_row + j] - t) * inside;                    \
                 ssd += uint(diff * diff);                                       \
                 sum += diff;                                                    \
+                n += inside;                                                    \
             }                                                                   \
+        }                                                                       \
+                                                                                \
+        /* A block that mostly leaves the frame cannot be reasonably matched. */\
+        if (${const int: MOTION_SEARCH_MIN_INSIDE} * n < bs2)                   \
+            return 0xFFFFFFFEu; /* still preferred over no result */            \
+        if (n < bs2) {                                                          \
+            float scale = float(bs2) / float(n);                                \
+            ssd = uint(float(ssd) * scale);                                     \
+            sum = int(float(sum) * scale);                                      \
         }                                                                       \
         @if (top)                                                               \
             ssd = zero_mean_ssd(ssd, sum);                                      \
@@ -1346,6 +1372,8 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         ivec2 elem = 2 * ivec2(i % ${const int: win / 2},                       \
                                i / ${const int: win / 2});                      \
         ivec4 px = luma8b($gain * $next_quad(origin + elem));                   \
+        /* Mark offscreen pixels (via the sign bit) */                          \
+        px |= -outside_quad(origin + elem);                                     \
         int j = win_base + elem.y * ${const int: win_stride} + elem.x;          \
         sTgt[j] = px.x;                                                         \
         sTgt[j + 1] = px.y;                                                     \
