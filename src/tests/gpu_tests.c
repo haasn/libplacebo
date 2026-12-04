@@ -3048,13 +3048,8 @@ static void pl_motion_tests(pl_gpu gpu)
             .ptr = flow,
         )));
 
-        const int bs = pl_motion_estimate_default_params.block_size_coarse;
         for (int y = 0; y < fh; y++) {
             for (int x = 0; x < fw; x++) {
-                // Blocks whose content leaves the frame have no exact match
-                const int bx = x * W / fw / bs * bs, by = y * H / fh / bs * bs;
-                if (bx + dx < 0 || bx + bs + dx > W || by + dy < 0 || by + bs + dy > H)
-                    continue;
                 REQUIRE_FEQ(flow[y][x][0] - dx, 0.0, 0.1);
                 REQUIRE_FEQ(flow[y][x][1] - dy, 0.0, 0.1);
             }
