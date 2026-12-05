@@ -181,7 +181,8 @@ static VkAccessFlags lower_access2(VkAccessFlags2 flags2)
     return flags;
 }
 
-static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2)
+static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2,
+                                         VkPipelineStageFlags none)
 {
     VkPipelineStageFlags flags = flags2 & VK_PIPELINE_STAGE_FLAG_BITS_MAX_ENUM;
     SET(VK_PIPELINE_STAGE_TRANSFER_BIT,     VK_PIPELINE_STAGE_2_COPY_BIT |
@@ -190,7 +191,7 @@ static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2)
                                             VK_PIPELINE_STAGE_2_CLEAR_BIT);
     SET(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
                                             VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT);
-    return flags;
+    return PL_DEF(flags, none);
 }
 
 #undef SET
@@ -207,6 +208,11 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
     pl_assert(info->memoryBarrierCount == 0);
     pl_assert(info->bufferMemoryBarrierCount + info->imageMemoryBarrierCount == 1);
 
+    // Fallback for when VK_KHR_synchronization2 is not available, where
+    // VK_PIPELINE_STAGE_2_NONE is not allowed.
+    const VkPipelineStageFlags src_none = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const VkPipelineStageFlags dst_none = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
     if (info->bufferMemoryBarrierCount) {
 
         const VkBufferMemoryBarrier2 *barr2 = info->pBufferMemoryBarriers;
@@ -222,8 +228,9 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
             .size                = barr2->size,
         };
 
-        vk->CmdPipelineBarrier(cmd->buf, lower_stage2(barr2->srcStageMask),
-                               lower_stage2(barr2->dstStageMask),
+        vk->CmdPipelineBarrier(cmd->buf,
+                               lower_stage2(barr2->srcStageMask, src_none),
+                               lower_stage2(barr2->dstStageMask, dst_none),
                                info->dependencyFlags,
                                0, NULL, 1, &barr, 0, NULL);
 
@@ -243,8 +250,9 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
             .subresourceRange    = barr2->subresourceRange,
         };
 
-        vk->CmdPipelineBarrier(cmd->buf, lower_stage2(barr2->srcStageMask),
-                               lower_stage2(barr2->dstStageMask),
+        vk->CmdPipelineBarrier(cmd->buf,
+                               lower_stage2(barr2->srcStageMask, src_none),
+                               lower_stage2(barr2->dstStageMask, dst_none),
                                info->dependencyFlags,
                                0, NULL, 0, NULL, 1, &barr);
     }
@@ -477,7 +485,7 @@ static VkResult vk_queue_submit2(struct vk_ctx *vk, VkQueue queue,
 
     for (int i = 0; i < num_deps; i++) {
         deps[i] = info2->pWaitSemaphoreInfos[i].semaphore;
-        masks[i] = lower_stage2(info2->pWaitSemaphoreInfos[i].stageMask);
+        masks[i] = lower_stage2(info2->pWaitSemaphoreInfos[i].stageMask, 0);
         depvals[i] = info2->pWaitSemaphoreInfos[i].value;
     }
     for (int i = 0; i < num_sigs; i++) {
