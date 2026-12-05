@@ -1134,9 +1134,9 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
      * multiple texels into a single load or shared memory bank. */             \
                                                                                 \
     /* All pixels of the tile in the reference frame. */                        \
-    shared uint sRef[${const int: ref_w * ref_h}];                              \
+    shared int sRef[${const int: ref_w * ref_h}];                               \
     /* Search windows in the target frame for each block of the tile. */        \
-    shared uint sTgt[${const int: bpg * block_stride}];                         \
+    shared int sTgt[${const int: bpg * block_stride}];                          \
     /* Minimum cost of all candidates for each block. */                        \
     shared uint best_cost[${const int: bpg}];                                   \
     /* Deterministic tie breaking rank. */                                      \
@@ -1145,12 +1145,12 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         /* Cost one pixel before and after the winner of each block, on x and   \
          * then on y. */                                                        \
         shared uint near_cost[${const int: 4 * bpg}];                           \
-        uint luma8b(float x) {                                                  \
-            return uint(round(clamp(x, 0.0, 1.0) * 255.0));                     \
+        int luma8b(float x) {                                                   \
+            return int(round(clamp(x, 0.0, 1.0) * 255.0));                      \
         }                                                                       \
     @}                                                                          \
-    uvec4 luma8b(vec4 x) {                                                      \
-        return uvec4(round(clamp(x, 0.0, 1.0) * 255.0));                        \
+    ivec4 luma8b(vec4 x) {                                                      \
+        return ivec4(round(clamp(x, 0.0, 1.0) * 255.0));                        \
     }                                                                           \
                                                                                 \
     @if (has_parent) {                                                          \
@@ -1196,8 +1196,8 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     @}                                                                          \
                                                                                 \
     /* Sum of the (squared) differences between `a` and `b`. */                 \
-    void sqdiff(uvec4 a, uvec4 b, inout int sum, inout uint sum2) {             \
-        ivec4 d = ivec4(a) - ivec4(b);                                          \
+    void sqdiff(ivec4 a, ivec4 b, inout int sum, inout uint sum2) {             \
+        ivec4 d = a - b;                                                        \
         uvec4 d2 = uvec4(d * d);                                                \
         sum  +=  d.x +  d.y +  d.z +  d.w;                                      \
         sum2 += d2.x + d2.y + d2.z + d2.w;                                      \
@@ -1224,7 +1224,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                         + (offset.y + i) * ${const int: win_stride}             \
                         + offset.x;                                             \
             for (int j = 0; j < ${const int: bs}; j++) {                        \
-                int diff = int(sRef[ref_row + j]) - int(sTgt[tgt_row + j]);     \
+                int diff = sRef[ref_row + j] - sTgt[tgt_row + j];               \
                 ssd += uint(diff * diff);                                       \
                 sum += diff;                                                    \
             }                                                                   \
@@ -1292,7 +1292,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
             ivec2 pos = blk * ${const int: bs}                                  \
                       + 2 * ivec2(j % ${const int: bs / 2},                     \
                                   j / ${const int: bs / 2});                    \
-            uvec4 ref_px = luma8b($prev_quad(pos));                             \
+            ivec4 ref_px = luma8b($prev_quad(pos));                             \
             for (int i = 0; i < ${const int: nseed}; i++)                       \
                 sqdiff(ref_px, luma8b($gain * $next_quad(pos + sd[i])),         \
                        psum[i], psum2[i]);                                      \
@@ -1313,7 +1313,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     {                                                                           \
         ivec2 elem = 2 * ivec2(int(i) % ${const int: ref_w / 2},                \
                                int(i) / ${const int: ref_w / 2});               \
-        uvec4 px = luma8b($prev_quad(tile * ${const int: bs} + elem));          \
+        ivec4 px = luma8b($prev_quad(tile * ${const int: bs} + elem));          \
         int j = elem.y * ${const int: ref_w} + elem.x;                          \
         sRef[j] = px.x;                                                         \
         sRef[j + 1] = px.y;                                                     \
@@ -1345,7 +1345,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     for (int i = c0; i < ${const int: win * win / 4}; i += ${const int: tpb}) { \
         ivec2 elem = 2 * ivec2(i % ${const int: win / 2},                       \
                                i / ${const int: win / 2});                      \
-        uvec4 px = luma8b($gain * $next_quad(origin + elem));                   \
+        ivec4 px = luma8b($gain * $next_quad(origin + elem));                   \
         int j = win_base + elem.y * ${const int: win_stride} + elem.x;          \
         sTgt[j] = px.x;                                                         \
         sTgt[j + 1] = px.y;                                                     \
