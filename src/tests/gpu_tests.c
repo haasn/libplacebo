@@ -217,6 +217,35 @@ static void pl_test_roundtrip(pl_gpu gpu, pl_tex tex[2],
         REQUIRE_MEMEQ(src, dst, bytes);
     }
 
+    // Test flipped blits. Flipped in every dimension.
+    pl_rect3d rc = {0, 0, 0, tex[0]->params.w, tex[0]->params.h, tex[0]->params.d};
+    pl_rect3d flipped = {rc.x1, rc.y1, rc.z1, rc.x0, rc.y0, rc.z0};
+    for (int i = 0; dst_tex == tex[1] && i < 2; i++) {
+        pl_tex_clear_ex(gpu, tex[1], (union pl_clear_color){0});
+        pl_tex_blit(gpu, &(struct pl_tex_blit_params) {
+            .src = tex[0],
+            .dst = tex[1],
+            .src_rc = i ? flipped : rc,
+            .dst_rc = i ? rc : flipped,
+        });
+
+        REQUIRE(pl_tex_download(gpu, &(struct pl_tex_transfer_params){
+            .tex = tex[1],
+            .ptr = dst,
+        }));
+
+        // Such a blit may convert the values. SNORM has two encodings of -1.0,
+        // and denormal floats may get flushed to zero
+        if (fmt->type == PL_FMT_SNORM || fmt->type == PL_FMT_FLOAT)
+            continue;
+
+        for (int n = 0; n < texels; n++) {
+            REQUIRE_MEMEQ(&src[n * fmt->texel_size],
+                          &dst[(texels - 1 - n) * fmt->texel_size],
+                          fmt->texel_size);
+        }
+    }
+
     // Exercise timer queries
     (void) pl_timer_query(gpu, ul);
     (void) pl_timer_query(gpu, dl);
