@@ -2550,10 +2550,13 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
         return false;
     }
 
+    // The upscaling that applies to both frames, ignoring any downscaling
+    const float src_scale = fmaxf(fminf(input->a.src_scale, input->b.src_scale), 1.0f);
+
     const int frame_w = input->a.tex->params.w;
     const int frame_h = input->a.tex->params.h;
-    const int w = scaled_size(frame_w, params->scale);
-    const int h = scaled_size(frame_h, params->scale);
+    const int w = scaled_size(frame_w, params->scale / src_scale);
+    const int h = scaled_size(frame_h, params->scale / src_scale);
     if (!motion_setup(gpu, obj, w, h, params, input->direction,
                       input->features))
         return false;

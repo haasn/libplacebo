@@ -98,6 +98,11 @@ struct pl_motion_estimate_frame {
     uint64_t sig; // must uniquely identify this frame
     struct pl_color_repr repr;
     struct pl_color_space color;
+
+    // If nonzero, the upscaling factor that was applied to `tex`, relative
+    // to the original source frame. The motion estimation resolution is
+    // automatically lowered to account for the difference.
+    float src_scale;
 };
 
 // Per-call inputs to pl_motion_estimate()
