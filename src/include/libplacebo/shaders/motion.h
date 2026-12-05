@@ -87,11 +87,6 @@ struct pl_motion_estimate_params {
 PL_API extern const struct pl_motion_estimate_params
     pl_motion_estimate_default_params;
 
-// Returns the number of blocks `pl_motion_estimate` searches at full
-// resolution, for frames of dimensions `w` x `h`. Purely informative.
-PL_API int pl_motion_num_blocks(int w, int h,
-                                const struct pl_motion_estimate_params *params);
-
 // One frame of the pair to estimate motion between.
 struct pl_motion_estimate_frame {
     pl_tex tex;   // must be sampleable

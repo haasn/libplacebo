@@ -551,17 +551,6 @@ static void invalidate_temporal(pl_gpu gpu, struct sh_motion_obj *obj,
     obj->valid = false;
 }
 
-int pl_motion_num_blocks(int w, int h,
-                         const struct pl_motion_estimate_params *params)
-{
-    const int bs = params->block_size_coarse;
-    if (w <= 0 || h <= 0 || bs <= 0)
-        return 0;
-
-    // Must match the grid computed by `pl_motion_estimate`.
-    return PL_DIV_UP(w, bs) * PL_DIV_UP(h, bs);
-}
-
 void pl_motion_reset(pl_shader_obj state)
 {
     struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
