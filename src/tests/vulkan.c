@@ -221,6 +221,7 @@ int main()
             .queue_transfer = vk->queue_transfer,
         ));
         REQUIRE(vk2);
+        REQUIRE_CMP(vk2->num_extensions, ==, vk->num_extensions, "d");
         pl_vulkan_destroy(&vk2);
 
         // Run these tests last because they disable some validation layers
