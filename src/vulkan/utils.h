@@ -36,6 +36,12 @@ size_t vk_struct_size(VkStructureType stype);
 // if the extension is not promoted.
 uint32_t vk_ext_promoted_ver(const char *extension);
 
+// Returns whether the features that an implementation of a given extension has
+// to support are enabled in `features`, in any of the structs that can hold
+// them. Always true for an extension without such features.
+bool vk_ext_features_enabled(const char *extension,
+                             const VkPhysicalDeviceFeatures2 *features);
+
 // Enum translation boilerplate
 VkExternalMemoryHandleTypeFlagBitsKHR vk_mem_handle_type(enum pl_handle_type);
 VkExternalSemaphoreHandleTypeFlagBitsKHR vk_sync_handle_type(enum pl_handle_type);

@@ -112,6 +112,34 @@ uint32_t vk_ext_promoted_ver(const char *extension)
     return 0;
 }
 
+static bool has_feature(const VkPhysicalDeviceFeatures2 *features,
+                        VkStructureType stype, size_t offset)
+{
+    const void *s = vk_find_struct(features, stype);
+    return s && *(const VkBool32 *) ((uintptr_t) s + offset);
+}
+
+bool vk_ext_features_enabled(const char *extension,
+                             const VkPhysicalDeviceFeatures2 *features)
+{
+{% for ext in vkexts %}
+{%  if ext.features %}
+    if (!strcmp(extension, "{{ ext.name }}")) {
+{%   for alternatives in ext.features %}
+        if (
+{%    for f in alternatives %}
+            !has_feature(features, {{ f.struct.stype }},
+                         offsetof({{ f.struct.name }}, {{ f.name }})){{ ' &&' if not loop.last else ')' }}
+{%    endfor %}
+            return false;
+{%   endfor %}
+        return true;
+    }
+{%  endif %}
+{% endfor %}
+    return true;
+}
+
 void vk_features_normalize(void *alloc, const VkPhysicalDeviceFeatures2 *fin,
                            uint32_t api_ver, VkPhysicalDeviceFeatures2 *out)
 {

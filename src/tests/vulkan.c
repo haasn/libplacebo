@@ -115,8 +115,58 @@ static void vulkan_swapchain_tests(pl_vulkan vk, VkSurfaceKHR surf)
     pl_swapchain_destroy(&sw);
 }
 
+static void vulkan_ext_features_tests(void)
+{
+    const VkPhysicalDeviceFeatures2 none = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    };
+
+    // A feature can be in the struct of its extension or in the one of the
+    // version that the extension was promoted to
+    const char *ext = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
+    REQUIRE(!vk_ext_features_enabled(ext, &none));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceSynchronization2Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            .synchronization2 = true,
+        },
+    }));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan13Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .synchronization2 = true,
+        },
+    }));
+    REQUIRE(!vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan13Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .maintenance4 = true,
+        },
+    }));
+
+    // One of several features is enough for this extension
+    ext = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+    REQUIRE(!vk_ext_features_enabled(ext, &none));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan12Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .shaderInt8 = true,
+        },
+    }));
+
+    // No features, and features that only come with other extensions
+    REQUIRE(vk_ext_features_enabled(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &none));
+    REQUIRE(vk_ext_features_enabled(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &none));
+}
+
 int main()
 {
+    vulkan_ext_features_tests();
+
     pl_log log = pl_test_logger();
     pl_vk_inst inst = pl_vk_inst_create(log, pl_vk_inst_params(
         .debug = true,

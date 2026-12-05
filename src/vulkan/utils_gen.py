@@ -118,13 +118,36 @@ def get_vkaccess(registry):
             access.write |= 1 << int(e.attrib['bitpos'])
     return access
 
-def get_vkexts(registry):
+def get_vkexts(registry, vkfeatures):
+    structs = { s.name: s for s in vkfeatures }
+    aliases = { t.attrib['name']: t.attrib['alias']
+                for t in registry.findall_type('struct') if 'alias' in t.attrib }
+
     for e in registry.iterfind('extensions/extension'):
         promoted_ver = None
         if res := re.match(r'VK_VERSION_(\d)_(\d)', e.attrib.get('promotedto', '')):
             promoted_ver = 'VK_API_VERSION_{0}_{1}'.format(res[1], res[2])
+
+        features = []
+        for r in e.iterfind('require'):
+            if 'depends' in r.attrib:
+                continue
+            for f in r.iterfind('feature'):
+                sname = f.attrib['struct']
+                sname = aliases.get(sname, sname)
+                names = f.attrib['name'].split(',')
+                if sname == 'VkPhysicalDeviceFeatures':
+                    sname = 'VkPhysicalDeviceFeatures2'
+                    names = ['features.' + n for n in names]
+                if not sname in structs:
+                    continue
+                features.append([ Obj(name = m.name, struct = r)
+                                  for m in structs[sname].features if m.name in names
+                                  for r in m.replacements ])
+
         yield Obj(name = e.attrib['name'],
-                  promoted_ver = promoted_ver)
+                  promoted_ver = promoted_ver,
+                  features = features)
 
 def get_vkfeatures(registry):
     structs = [];
@@ -208,6 +231,7 @@ if __name__ == '__main__':
 
     tree = ET.parse(xmlfile)
     registry = VkXML(tree.getroot())
+    vkfeatures = list(get_vkfeatures(registry))
     with open(outfile, 'w') as f:
         f.write(TEMPLATE.render(
             vkresults = get_vkenum(registry, 'VkResult'),
@@ -220,6 +244,6 @@ if __name__ == '__main__':
             vkobjects = get_vkobjects(registry),
             vkstructs = get_vkstructs(registry),
             vkaccess = get_vkaccess(registry),
-            vkexts = get_vkexts(registry),
-            vkfeatures = get_vkfeatures(registry),
+            vkexts = list(get_vkexts(registry, vkfeatures)),
+            vkfeatures = vkfeatures,
         ))
