@@ -591,7 +591,12 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
         gpu->pci.function = pci_props.pciFunction;
     }
 
-    if (vk->CmdPushDescriptorSetKHR)
+    const VkPhysicalDeviceVulkan14Features *vk14 = vk_find_struct(&vk->features,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES);
+    bool has_pushd = vk14 && vk14->pushDescriptor;
+    for (int i = 0; i < vk->exts.num; i++)
+        has_pushd |= !strcmp(vk->exts.elem[i], VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (vk->CmdPushDescriptorSetKHR && has_pushd)
         p->max_push_descriptors = pushd_props.maxPushDescriptors;
 
     if (copy_props.copyDstLayoutCount || copy_props.copySrcLayoutCount) {
