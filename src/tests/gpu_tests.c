@@ -3012,7 +3012,8 @@ static void pl_motion_tests(pl_gpu gpu)
     pl_shader_obj state = NULL;
     REQUIRE(fbo && flow_fbo && dp);
 
-    printf("- test pl_motion_estimate\n");
+    for (float scale = 1.0f; scale >= 0.5f; scale /= 2) {
+    printf("- test pl_motion_estimate (scale %.1f)\n", scale);
     REQUIRE(pl_motion_estimate(pl_motion_estimate_input(
         .gpu        = gpu,
         .dispatch   = dp,
@@ -3021,16 +3022,19 @@ static void pl_motion_tests(pl_gpu gpu)
         .direction  = PL_MOTION_BOTH,
         .features   = PL_MOTION_GLOBAL,
         .state      = &state,
-    ), &pl_motion_estimate_default_params));
+    ), pl_motion_estimate_params( .scale = scale )));
 
     for (int i = 0; i < 2; i++) {
         enum pl_motion_direction dir = i ? PL_MOTION_BACKWARD : PL_MOTION_FORWARD;
         const int dx = i ? -DX : DX, dy = i ? -DY : DY;
 
+        float fs_x, fs_y;
+        REQUIRE(pl_motion_scale(state, W, H, &fs_x, &fs_y));
+
         float gx, gy;
         REQUIRE(pl_motion_get_global(state, dir, &gx, &gy, NULL));
-        REQUIRE_FEQ(gx - dx, 0.0, 0.1);
-        REQUIRE_FEQ(gy - dy, 0.0, 0.1);
+        REQUIRE_FEQ(fs_x * gx - dx, 0.0, 0.1);
+        REQUIRE_FEQ(fs_y * gy - dy, 0.0, 0.1);
 
         pl_tex flow_tex = pl_motion_get_flow(state, dir);
         REQUIRE(flow_tex);
@@ -3050,10 +3054,11 @@ static void pl_motion_tests(pl_gpu gpu)
 
         for (int y = 0; y < fh; y++) {
             for (int x = 0; x < fw; x++) {
-                REQUIRE_FEQ(flow[y][x][0] - dx, 0.0, 0.1);
-                REQUIRE_FEQ(flow[y][x][1] - dy, 0.0, 0.1);
+                REQUIRE_FEQ(flow[y][x][0] * fs_x - dx, 0.0, 0.1 * fs_x);
+                REQUIRE_FEQ(flow[y][x][1] * fs_y - dy, 0.0, 0.1 * fs_y);
             }
         }
+    }
     }
 
     for (enum pl_frame_interp_algo algo = 0; algo < PL_FRAME_INTERP_ALGO_COUNT; algo++) {
