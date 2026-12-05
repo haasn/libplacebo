@@ -519,6 +519,7 @@ static void generate_shaders(pl_dispatch dp,
             // type of data we will be reading/writing to this image.
             pl_tex tex = sd->binding.object;
             const char *format = tex->params.format->glsl_format;
+            char prefix = sampler_prefixes[tex->params.format->type];
             int dims = pl_tex_params_dimension(tex->params);
             if (gpu->glsl.vulkan) {
                 if (format) {
@@ -535,8 +536,8 @@ static void generate_shaders(pl_dispatch dp,
                 ADD(pre, " coherent");
             if (sd->memory & PL_MEMORY_VOLATILE)
                 ADD(pre, " volatile");
-            ADD(pre, " restrict uniform %s "$";\n",
-                types[dims], sh_ident_unpack(desc->name));
+            ADD(pre, " restrict uniform %c%s "$";\n",
+                prefix, types[dims], sh_ident_unpack(desc->name));
             break;
         }
 
