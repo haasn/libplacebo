@@ -551,6 +551,11 @@ static void invalidate_temporal(pl_gpu gpu, struct sh_motion_obj *obj,
     obj->valid = false;
 }
 
+static int scaled_size(int size, float scale)
+{
+    return lrintf(fmaxf(size * scale, 1.0f));
+}
+
 void pl_motion_reset(pl_shader_obj state)
 {
     struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
@@ -710,7 +715,8 @@ static bool params_eq(const struct pl_motion_estimate_params *a,
            a->pyramid_levels == b->pyramid_levels &&
            a->search_radius_coarse == b->search_radius_coarse &&
            a->search_radius_fine == b->search_radius_fine &&
-           a->inpaint_threshold == b->inpaint_threshold;
+           a->inpaint_threshold == b->inpaint_threshold &&
+           a->scale == b->scale;
 }
 
 static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
@@ -795,6 +801,11 @@ static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
         return false;
     }
 
+    if (params->scale < 0.5f || params->scale > 1.0f) {
+        PL_ERR(gpu, "pl_motion_estimate: scale must be in [0.5, 1]!");
+        return false;
+    }
+
     return true;
 }
 
@@ -810,7 +821,7 @@ static void fix_params(struct pl_motion_estimate_params *params)
     }
 }
 
-// Convert an input frame to luma.
+// Convert an input frame to luma and scale it down (if needed)
 static bool convert_to_luma(pl_dispatch dispatch,
                             const struct pl_motion_estimate_frame *frame,
                             pl_tex out)
@@ -820,7 +831,12 @@ static bool convert_to_luma(pl_dispatch dispatch,
     pl_color_space_infer(&color);
 
     pl_shader sh = pl_dispatch_begin(dispatch);
-    if (!pl_shader_sample_direct(sh, pl_sample_src( .tex = frame->tex ))) {
+    if (!pl_shader_sample_direct(sh, pl_sample_src(
+            .tex   = frame->tex,
+            .new_w = out->params.w,
+            .new_h = out->params.h,
+        )))
+    {
         pl_dispatch_abort(dispatch, &sh);
         return false;
     }
@@ -2534,8 +2550,10 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
         return false;
     }
 
-    const int w = input->a.tex->params.w;
-    const int h = input->a.tex->params.h;
+    const int frame_w = input->a.tex->params.w;
+    const int frame_h = input->a.tex->params.h;
+    const int w = scaled_size(frame_w, params->scale);
+    const int h = scaled_size(frame_h, params->scale);
     if (!motion_setup(gpu, obj, w, h, params, input->direction,
                       input->features))
         return false;

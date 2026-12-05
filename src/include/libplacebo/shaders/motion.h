@@ -70,6 +70,10 @@ struct pl_motion_estimate_params {
     // If nonzero, vectors whose visibility is below this threshold are blended
     // with those of more visible content around them. Valid range is [0,1].
     float inpaint_threshold;
+
+    // If set below 1.0, estimate motion at a reduced scale. Useful as a
+    // speed vs quality trade-off. Must be in the range [0.5, 1.0].
+    float scale;
 };
 
 #define PL_MOTION_ESTIMATE_DEFAULTS                                            \
@@ -78,7 +82,8 @@ struct pl_motion_estimate_params {
     .pyramid_levels         = 0,                                               \
     .search_radius_coarse   = 4,                                               \
     .search_radius_fine     = 1,                                               \
-    .inpaint_threshold      = 0.35,
+    .inpaint_threshold      = 0.35,                                            \
+    .scale                  = 1.0,
 
 #define pl_motion_estimate_params(...)                                         \
     (&(struct pl_motion_estimate_params) {                                     \
@@ -153,10 +158,14 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 //   .w   How likely the source content of the vector is to be visible in the
 //        target frame, from 1.0 for visible to 0.0 for occluded content.
 //
-// This texture may have a size that differs from the inputs themselves.
-// However, the granularity is guaranteed to lie somewhere in the range
-// [block_size_fine, block_size_coarse]. `tex->params` provides the exact
-// dimensions and format.
+// Warning: The scale of the flow field may not match the scale of the input
+// frames, and should be multiplied by the factors from pl_motion_scale().
+//
+// This texture may, in general, also have a size that differs from the
+// effective flow resolution. However, the effective granularity is guaranteed
+// to lie somewhere in the range [block_size_fine, block_size_coarse].
+//
+// `tex->params` provides the exact dimensions and format.
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
 
