@@ -1438,8 +1438,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ivec2 winner = $cand(int(best_rank[b]));                                    \
     @if (base) {                                                                \
         for (int i = c0; i < 4; i += ${const int: tpb}) {                       \
-            ivec2 adj = winner;                                                 \
-            adj[i / 2] += 2 * (i % 2) - 1;                                      \
+            ivec2 adj = winner + (2 * (i % 2) - 1) * ivec2(1 - i / 2, i / 2);   \
             near_cost[4 * b + i] = window_ssd(b, adj + ${const int: wr});       \
         }                                                                       \
         barrier();                                                              \
