@@ -938,7 +938,7 @@ bool pl_tex_blit_compute(pl_gpu gpu, const struct pl_tex_blit_params *params)
     GLSL("ivec3 pos = ivec3(gl_GlobalInvocationID); \n"
          "%s dst_pos = %s(pos + ivec3(%d, %d, %d)); \n",
          ivecs[dst_dims], ivecs[dst_dims],
-         params->dst_rc.x0, params->dst_rc.y0, params->dst_rc.z0);
+         dst_rc.x0, dst_rc.y0, dst_rc.z0);
 
     if (needs_sampling || (needs_scaling && params->src->params.sampleable)) {
 
@@ -1004,12 +1004,13 @@ bool pl_tex_blit_compute(pl_gpu gpu, const struct pl_tex_blit_params *params)
             GLSL("ivec3 src_pos = pos; \n");
         }
 
+        bool flip_x = src_rc.x1 < src_rc.x0;
+        bool flip_y = src_rc.y1 < src_rc.y0;
+        bool flip_z = src_rc.z1 < src_rc.z0;
         GLSL("src_pos = ivec3(%d, %d, %d) * src_pos + ivec3(%d, %d, %d);    \n"
              "imageStore("$", dst_pos, imageLoad("$", %s(src_pos)));        \n",
-             src_rc.x1 < src_rc.x0 ? -1 : 1,
-             src_rc.y1 < src_rc.y0 ? -1 : 1,
-             src_rc.z1 < src_rc.z0 ? -1 : 1,
-             src_rc.x0, src_rc.y0, src_rc.z0,
+             flip_x ? -1 : 1, flip_y ? -1 : 1, flip_z ? -1 : 1,
+             src_rc.x0 - flip_x, src_rc.y0 - flip_y, src_rc.z0 - flip_z,
              dst, src, ivecs[src_dims]);
 
     }
