@@ -34,6 +34,7 @@ struct cached_frame {
     struct pl_color_repr repr;
     struct pl_icc_profile profile;
     pl_rect2df crop;
+    float src_scale; // effective upscaling ratio relative to the input
     pl_tex tex;
     int comps;
     bool evict; // for garbage collection
@@ -4066,6 +4067,7 @@ static struct pl_motion_estimate_frame interp_frame(const struct cached_frame *f
         .sig   = f->signature,
         .repr  = f->repr,
         .color = f->color,
+        .src_scale = f->src_scale,
     };
 
     // Ignore differences in HDR metadata, as for frame mixing
@@ -4372,8 +4374,14 @@ retry:
                           inter_pass.img.repr,
                           &shift);
 
+            float src_w = fabsf(pl_rect_w(inter_pass.ref_rect)),
+                  src_h = fabsf(pl_rect_h(inter_pass.ref_rect));
+            if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90)
+                PL_SWAP(src_w, src_h);
+
             f->params_hash = par_info.hash;
             f->crop = img->crop;
+            f->src_scale = fminf(out_w / src_w, out_h / src_h);
             f->color = inter_pass.img.color;
             f->repr = inter_pass.img.repr;
             f->comps = inter_pass.img.comps;
