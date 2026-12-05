@@ -392,37 +392,38 @@ void pl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
     strip_coords(src, &fixed.src_rc);
     strip_coords(dst, &fixed.dst_rc);
 
-    require(fixed.src_rc.x0 >= 0 && fixed.src_rc.x0 < src->params.w);
-    require(fixed.src_rc.x1 > 0 && fixed.src_rc.x1 <= src->params.w);
-    require(fixed.dst_rc.x0 >= 0 && fixed.dst_rc.x0 < dst->params.w);
-    require(fixed.dst_rc.x1 > 0 && fixed.dst_rc.x1 <= dst->params.w);
+    pl_rect3d src_rc = fixed.src_rc, dst_rc = fixed.dst_rc;
+    pl_rect3d_normalize(&src_rc);
+    pl_rect3d_normalize(&dst_rc);
+
+    require(src_rc.x0 >= 0 && src_rc.x0 < src->params.w);
+    require(src_rc.x1 > 0 && src_rc.x1 <= src->params.w);
+    require(dst_rc.x0 >= 0 && dst_rc.x0 < dst->params.w);
+    require(dst_rc.x1 > 0 && dst_rc.x1 <= dst->params.w);
 
     if (src->params.h) {
-        require(fixed.src_rc.y0 >= 0 && fixed.src_rc.y0 < src->params.h);
-        require(fixed.src_rc.y1 > 0 && fixed.src_rc.y1 <= src->params.h);
+        require(src_rc.y0 >= 0 && src_rc.y0 < src->params.h);
+        require(src_rc.y1 > 0 && src_rc.y1 <= src->params.h);
     }
 
     if (dst->params.h) {
-        require(fixed.dst_rc.y0 >= 0 && fixed.dst_rc.y0 < dst->params.h);
-        require(fixed.dst_rc.y1 > 0 && fixed.dst_rc.y1 <= dst->params.h);
+        require(dst_rc.y0 >= 0 && dst_rc.y0 < dst->params.h);
+        require(dst_rc.y1 > 0 && dst_rc.y1 <= dst->params.h);
     }
 
     if (src->params.d) {
-        require(fixed.src_rc.z0 >= 0 && fixed.src_rc.z0 < src->params.d);
-        require(fixed.src_rc.z1 > 0 && fixed.src_rc.z1 <= src->params.d);
+        require(src_rc.z0 >= 0 && src_rc.z0 < src->params.d);
+        require(src_rc.z1 > 0 && src_rc.z1 <= src->params.d);
     }
 
     if (dst->params.d) {
-        require(fixed.dst_rc.z0 >= 0 && fixed.dst_rc.z0 < dst->params.d);
-        require(fixed.dst_rc.z1 > 0 && fixed.dst_rc.z1 <= dst->params.d);
+        require(dst_rc.z0 >= 0 && dst_rc.z0 < dst->params.d);
+        require(dst_rc.z1 > 0 && dst_rc.z1 <= dst->params.d);
     }
 
     pl_rect3d full = {0, 0, 0, dst->params.w, dst->params.h, dst->params.d};
     strip_coords(dst, &full);
-
-    pl_rect3d rcnorm = fixed.dst_rc;
-    pl_rect3d_normalize(&rcnorm);
-    if (pl_rect3d_eq(rcnorm, full))
+    if (pl_rect3d_eq(dst_rc, full))
         pl_tex_invalidate(gpu, dst);
 
     const struct pl_gpu_fns *impl = PL_PRIV(gpu);
