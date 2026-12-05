@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '406': 'add pl_motion_scale',
       '405': 'remove pl_motion_num_blocks',
       '404': 'add pl_motion_estimate_params.inpaint_threshold',
       '403': 'remove PL_MOTION_QUALITY/OCCLUSION, merge pl_motion_get_quality/occlusion into pl_motion_get_flow',

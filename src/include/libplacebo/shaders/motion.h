@@ -170,9 +170,17 @@ PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
 //         float global_confidence; // offset 8
 //     };
 //
-// See pl_motion_get_flow(), PL_MOTION_GLOBAL.
+// See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
 PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
                                        enum pl_motion_direction dir);
+
+// Returns the scaling factors to adapt the flow field (as returned by
+// `pl_motion_get_flow` and `pl_motion_get_global{,_buf}`) to an arbitrary
+// frame of size `w x h`.
+//
+// Returns false if no motion has been estimated.
+PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
+                            float *scale_x, float *scale_y);
 
 // Helper to read and access the last global motion buffer from the GPU.
 // Returns false if no global motion is available.

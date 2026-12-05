@@ -21,10 +21,10 @@
 
 #include <libplacebo/shaders/motion.h>
 
-// Defines a macro `vec3(mv.x, mv.y, confidence)`
+// Defines a macro `vec3(mv.x, mv.y, confidence)`, scaled to `w x h`.
 ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
-                         enum pl_motion_direction dir);
+                         enum pl_motion_direction dir, int w, int h);
 
-// Binds and returns the final flow field
+// Defines a macro `vec4 flow(vec2 pos)`, scaled to `w x h`.
 ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
-                       enum pl_motion_direction dir);
+                       enum pl_motion_direction dir, int w, int h);

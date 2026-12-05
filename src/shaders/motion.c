@@ -573,14 +573,36 @@ pl_tex pl_motion_get_flow(pl_shader_obj state, enum pl_motion_direction dir)
     return obj->dir[d].output;
 }
 
-ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
-                       enum pl_motion_direction dir)
+bool pl_motion_scale(pl_shader_obj state, int w, int h,
+                     float *scale_x, float *scale_y)
 {
+    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
+                                              struct sh_motion_obj);
+    if (!obj || !obj->valid)
+        return false;
+
+    *scale_x = (float) w / obj->frame_w;
+    *scale_y = (float) h / obj->frame_h;
+    return true;
+}
+
+ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
+                       enum pl_motion_direction dir, int w, int h)
+{
+    float scale_x, scale_y;
     pl_tex flow = pl_motion_get_flow(state, dir);
-    if (!flow)
+    if (!flow || !pl_motion_scale(state, w, h, &scale_x, &scale_y))
         return NULL_IDENT;
 
-    return bind_tex(sh, "motion_flow", flow);
+    ident_t sx = sh_var_float(sh, "scale_x", scale_x, true);
+    ident_t sy = sh_var_float(sh, "scale_y", scale_y, true);
+    ident_t tex = bind_tex(sh, "flow", flow);
+    ident_t fn = sh_fresh(sh, "motion_flow");
+    // clang-format off
+#pragma GLSLP /* sh_motion_flow */                                              \
+    #define $fn(pos) (textureLod($tex, pos, 0.0) * vec4($sx, $sy, 1.0, 1.0))
+    // clang-format on
+    return fn;
 }
 
 pl_buf pl_motion_get_global_buf(pl_shader_obj state,
@@ -634,10 +656,11 @@ static const struct pl_buffer_var
 };
 
 ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
-                         enum pl_motion_direction dir)
+                         enum pl_motion_direction dir, int w, int h)
 {
+    float scale_x, scale_y;
     pl_buf global = pl_motion_get_global_buf(state, dir);
-    if (!global)
+    if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y))
         return NULL_IDENT;
 
     pl_assert(global->params.size >= sizeof(struct global_buf_data));
@@ -645,13 +668,15 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
     bind_buf(sh, "global_motion_desc", global, PL_DESC_ACCESS_READONLY,
              global_buf_vars[dir], GLOBAL_BUF_NUM_VARS);
 
+    ident_t sx = sh_var_float(sh, "scale_x", scale_x, true);
+    ident_t sy = sh_var_float(sh, "scale_y", scale_y, true);
     ident_t gm = sh_fresh(sh, "global_motion");
     // clang-format off
 #pragma GLSLP /* sh_motion_global */                                            \
     @if (dir == PL_MOTION_FORWARD)                                              \
-    #define $gm vec3(global_mv_fwd, global_confidence_fwd)                      \
+    #define $gm vec3(vec2($sx, $sy) * global_mv_fwd, global_confidence_fwd)     \
     @else                                                                       \
-    #define $gm vec3(global_mv_bwd, global_confidence_bwd)                      \
+    #define $gm vec3(vec2($sx, $sy) * global_mv_bwd, global_confidence_bwd)     \
 
     // clang-format on
     return gm;
@@ -2610,7 +2635,7 @@ static bool frame_interp_global(pl_shader sh,
         return false;
 
     sh_describe(sh, "frame interpolation (global motion)");
-    ident_t gm = sh_motion_global(sh, state, PL_MOTION_FORWARD);
+    ident_t gm = sh_motion_global(sh, state, PL_MOTION_FORWARD, tpars->w, tpars->h);
     pl_assert(gm);
 
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
@@ -2687,7 +2712,8 @@ static bool frame_interp_visualize(pl_shader sh,
     if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
         return false;
 
-    ident_t flow = sh_motion_flow(sh, *input->state, PL_MOTION_FORWARD);
+    ident_t flow = sh_motion_flow(sh, *input->state, PL_MOTION_FORWARD,
+                                  tpars->w, tpars->h);
     if (!flow) {
         PL_ERR(sh, "pl_shader_frame_interp: no flow field available!");
         return false;
@@ -2720,7 +2746,7 @@ static bool frame_interp_visualize(pl_shader sh,
     const vec3 R = vec3(1.0, 0.0, 0.0), Y = vec3(1.0, 1.0, 0.0),                \
                G = vec3(0.0, 1.0, 0.0), C = vec3(0.0, 1.0, 1.0),                \
                B = vec3(0.0, 0.0, 1.0), M = vec3(1.0, 0.0, 1.0);                \
-    vec3 uvq = textureLod($flow, $pos, 0.0).xyz;                                \
+    vec3 uvq = $flow($pos).xyz;                                                 \
     vec2 uv = uvq.xy;                                                           \
     float rad = length(uv);                                                     \
     vec3 col = vec3(1.0);                                                       \
