@@ -21,28 +21,10 @@
 
 #include <libplacebo/shaders/motion.h>
 
-// These are internal helpers to bind various buffers or textures to shaders.
-// The public API in `include/libplacebo/shaders/motion.h` contain functions
-// for getting the `pl_tex` or `pl_buf` directly.
-
-// Binds the global motion SSBO of a single direction to `sh` as a read-only
-// storage buffer descriptor, and returns an identifier for a
-// `vec3(mv.x, mv.y, confidence)` representing the global motion estimate.
-// mv.x and mv.y are integer pixel offsets, confidence is a float in [0,1], with
-// 1 representing 100% confidence. Returns NULL_IDENT if the global motion of
-// `dir` was not estimated for the current frame pair. May be called once per
-// direction per shader.
-// NOTE: the confidence is currently always 1.
+// Defines a macro `vec3(mv.x, mv.y, confidence)`
 ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
                          enum pl_motion_direction dir);
 
-// Binds the top-level flow field of a single direction to `sh` as a read-only
-// texture with nearest sampling, and returns an identifier for the texture.
-// The texture is not guaranteed to match the dimensions of the frames that it
-// estimated motion between, as motion may be stored in block granularity; the
-// texture should be sampled with relative coordinates. Each element of the
-// texture is laid out as described for `pl_motion_get_flow`. Returns
-// NULL_IDENT if the most recent call to `pl_motion_estimate` did not compute
-// `dir`, or if it was not successfully called prior to this function call.
+// Binds and returns the final flow field
 ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
                        enum pl_motion_direction dir);
