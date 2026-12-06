@@ -1887,8 +1887,9 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             /* The vector around the parent that is most visible as found,   */ \
             /* rather than filled in. The parent itself wins ties.           */ \
             float best_found = min(best.z, best.w);                             \
-            for (int k = 0; k < 9; k++) {                                       \
-                ivec2 off = ivec2(k % 3, k / 3) - 1;                            \
+            for (int k = 0; k < 8; k++) {                                       \
+                int i = k < 4 ? k : k + 1;                                      \
+                ivec2 off = ivec2(i % 3, i / 3) - 1;                            \
                 ivec2 neigh = clamp(parent_pos + off, ivec2(0), parent_max);    \
                 vec4 pv = texelFetch($parent, neigh, 0);                        \
                 float f = min(pv.z, pv.w);                                      \
