@@ -2085,7 +2085,7 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
         int i = 0;                                                              \
         for (; i < bins; i++) {                                                 \
             sum += s_hist[tid][i];                                              \
-            if (sum > ${const uint: num / 2})                                   \
+            if (sum > ${uint: num / 2})                                         \
                 break;                                                          \
         }                                                                       \
         /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
