@@ -1076,10 +1076,11 @@ ident_t sh_tex_load_block(pl_shader sh, int bw, int bh, uint8_t comps,
 #pragma GLSLH                                                                   \
     void $fn(ivec2 pos, out ${vecType: comps} v[${const int: bw * bh}])         \
     {                                                                           \
-        ivec2 tex_range = ivec2(${int: tpars->w - 1}, ${int: tpars->h - 1});    \
-        for (int i = 0; i < ${const int: bw * bh}; i++) {                       \
-            ivec2 p = pos + ivec2(i % ${const int: bw}, i / ${const int: bw});  \
-            p = clamp(p, ivec2(0), tex_range);                                  \
+        const ivec2 bs = ivec2(${const int: bw}, ${const int: bh});             \
+        ivec2 tex_size = ivec2(${int: tpars->w}, ${int: tpars->h});             \
+        for (int i = 0; i < bs.x * bs.y; i++) {                                 \
+            ivec2 p = pos + ivec2(i % bs.x, i / bs.x);                          \
+            p = clamp(p, ivec2(0), tex_size - 1);                               \
             v[i] = texelFetch($tex, p, 0).${swizzle: comps};                    \
         }                                                                       \
     }
@@ -1108,9 +1109,9 @@ ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
 #pragma GLSLH                                                                   \
     $type $fn(ivec2 pos)                                                        \
     {                                                                           \
+        ivec2 tex_size = ivec2(${int: tpars->w}, ${int: tpars->h});             \
         @if (gather) {                                                          \
-            vec2 coord = vec2(pos + 1) * vec2(${float: 1.0f / tpars->w},        \
-                                              ${float: 1.0f / tpars->h});       \
+            vec2 coord = vec2(pos + 1) / vec2(tex_size);                        \
             @if (n == 1) {                                                      \
                 @if (comp[0] == 0) {                                            \
                     return textureGather($tex, coord).wzxy;                     \
@@ -1124,9 +1125,8 @@ ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
                     textureGather($tex, coord, ${const int: comp[1]}).wzxy);    \
             @}                                                                  \
         @} else {                                                               \
-            ivec2 tex_range = ivec2(${int: tpars->w - 1}, ${int: tpars->h - 1});\
-            ivec2 p0 = clamp(pos, ivec2(0), tex_range);                         \
-            ivec2 p1 = clamp(pos + 1, ivec2(0), tex_range);                     \
+            ivec2 p0 = clamp(pos, ivec2(0), tex_size - 1);                      \
+            ivec2 p1 = clamp(pos + 1, ivec2(0), tex_size - 1);                  \
             ivec2 p10 = ivec2(p1.x, p0.y), p01 = ivec2(p0.x, p1.y);             \
             ${vecType: comps} t00 = texelFetch($tex, p0,  0).${swizzle: comps}; \
             ${vecType: comps} t10 = texelFetch($tex, p10, 0).${swizzle: comps}; \
@@ -1188,16 +1188,17 @@ ident_t sh_block_ssd(pl_shader sh, int bw, int bh, uint8_t comp, ident_t tex,
     {                                                                           \
         /* The samples share the fraction of `pos`: interpolate them from the   \
          * texels under them, fetched two rows at a time. */                    \
+        const ivec2 bs = ivec2(${const int: bw}, ${const int: bh});             \
         vec2 fl = floor(pos), fr = pos - fl;                                    \
-        float top[${const int: bw}], bot[${const int: bw}];                     \
-        float prev[${const int: bw}];                                           \
+        float top[bs.x], bot[bs.x];                                             \
+        float prev[bs.x];                                                       \
         float ssd = 0.0, d;                                                     \
         @for (y < bh) {                                                         \
             @if @(y % 2 == 0) {                                                 \
                 @if @(y == 0)                                                   \
                     $rows(ivec2(fl), fr.x, top, bot);                           \
                 @for (x < bw) {                                                 \
-                    d = ref[@y * ${const int: bw} + @x]                         \
+                    d = ref[@y * bs.x + @x]                                     \
                       - gain * mix(top[@x], bot[@x], fr.y);                     \
                     ssd += d * d;                                               \
                 @}                                                              \
@@ -1205,7 +1206,7 @@ ident_t sh_block_ssd(pl_shader sh, int bw, int bh, uint8_t comp, ident_t tex,
                 prev = bot;                                                     \
                 $rows(ivec2(fl) + ivec2(0, @y + 1), fr.x, top, bot);            \
                 @for (x < bw) {                                                 \
-                    d = ref[@y * ${const int: bw} + @x]                         \
+                    d = ref[@y * bs.x + @x]                                     \
                       - gain * mix(prev[@x], top[@x], fr.y);                    \
                     ssd += d * d;                                               \
                 @}                                                              \
