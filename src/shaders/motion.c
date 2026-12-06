@@ -441,13 +441,13 @@ static bool motion_plan(pl_gpu gpu,
 {
     // See `motion_search_pass`. The prior may be missing when it runs, which
     // only takes less shared memory.
-    const bool top = s->level == levels - 1;
-    const bool base = s->level == 0;
+    const bool is_top = s->level == levels - 1;
+    const bool is_base = s->level == 0;
     const struct motion_seeds seeds = motion_seeds_plan(has_parent, true);
     const int grid_w = s->output->params.w, grid_h = s->output->params.h;
 
     const int block_size = params->block_size_coarse;
-    const int radius = top && !base ? params->search_radius_coarse
+    const int radius = is_top && !is_base ? params->search_radius_coarse
                                     : params->search_radius_fine;
     const int ncand = PL_SQUARE(2 * radius + 1);
     const int max_group = gpu->glsl.max_group_threads;
@@ -464,7 +464,7 @@ static bool motion_plan(pl_gpu gpu,
 
     while (bpgx > 1 || bpgy > 1) {
         const struct motion_shmem_layout shmem = motion_compute_shmem_layout(
-            block_size, radius, bpgx, bpgy, seeds.num, base, top);
+            block_size, radius, bpgx, bpgy, seeds.num, is_base, is_top);
 
         if (bpgx * bpgy * threads_block <= max_threads &&
             shmem.size <= gpu->glsl.max_shmem_size)
@@ -477,7 +477,7 @@ static bool motion_plan(pl_gpu gpu,
     }
 
     const struct motion_shmem_layout shmem = motion_compute_shmem_layout(
-        block_size, radius, bpgx, bpgy, seeds.num, base, top);
+        block_size, radius, bpgx, bpgy, seeds.num, is_base, is_top);
 
     if (bpgx * bpgy * threads_block > max_threads) {
         PL_ERR(gpu,
@@ -1028,10 +1028,10 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // brightness between the frames, as on a fade, otherwise outweighs
     // the match of the content. Its vectors then measure that change,
     // which the levels below compensate.
-    const bool top = level == dir->input.num - 1;
-    const bool base = level == 0;
-    const bool coarsest = top && !base;
-    pl_buf gain_buf = top ? NULL : dir->gain;
+    const bool is_top = level == dir->input.num - 1;
+    const bool is_base = level == 0;
+    const bool is_coarsest = is_top && !is_base;
+    pl_buf gain_buf = is_top ? NULL : dir->gain;
 
     // Seed the motion search using the prior at the corresponding
     // level of the motion search pyramid.
@@ -1058,7 +1058,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int tpb     = PL_MIN(ncand, max_threads);
     const int threads = bpg * tpb;
     const int nseed   = seeds.num;
-    const int wr      = r + base; // radius of the search window
+    const int wr      = r + is_base; // radius of the search window
 
     // Total size of tile.
     const int ref_w = bpgx * bs, ref_h = bpgy * bs;
@@ -1066,7 +1066,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const float block_px = bs * bs;
 
     const struct motion_shmem_layout shmem =
-        motion_compute_shmem_layout(bs, r, bpgx, bpgy, nseed, base, top);
+        motion_compute_shmem_layout(bs, r, bpgx, bpgy, nseed, is_base, is_top);
     const int win          = shmem.win;
     const int win_stride   = shmem.win_stride;
     const int block_stride = shmem.block_stride;
@@ -1095,7 +1095,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // index, so the reduction can minimize the rank to resolve ties
     // deterministically.
     ident_t cand = sh_lut(sh, sh_lut_params(
-        .object   = &obj->cand_lut[coarsest],
+        .object   = &obj->cand_lut[is_coarsest],
         .var_type = PL_VAR_SINT,
         .lut_type = SH_LUT_UNIFORM,
         .method   = SH_LUT_NONE,
@@ -1139,8 +1139,8 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int prior_w = has_prior ? prior_tex->params.w : 0;
     const int prior_h = has_prior ? prior_tex->params.h : 0;
     const int rank_prior = seeds.rank[MOTION_SEED_PRIOR];
-    const bool prior_neg = prior_kind != MOTION_PRIOR_SAME;
-    const bool prior_inv = prior_kind == MOTION_PRIOR_INVERT;
+    const bool is_prior_negated = prior_kind != MOTION_PRIOR_SAME;
+    const bool is_prior_inverted = prior_kind == MOTION_PRIOR_INVERT;
     const float fbs = bs;
     ident_t prior = NULL_IDENT;
     if (has_prior) {
@@ -1155,7 +1155,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     if (nseed > 1) {
         sh_partial_sums(sh, PL_VAR_UINT, 0x1, bpg, parts, nseed, &put_sum2,
                         &total_sum2);
-        if (top) {
+        if (is_top) {
             sh_partial_sums(sh, PL_VAR_SINT, 0x1, bpg, parts, nseed, &put_sum,
                             &total_sum);
         }
@@ -1181,7 +1181,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     shared uint best_cost[${const int: bpg}];                                   \
     /* Deterministic tie breaking rank. */                                      \
     shared uint best_rank[${const int: bpg}];                                   \
-    @if (base) {                                                                \
+    @if (is_base) {                                                             \
         /* Cost one pixel before and after the winner of each block, on x and   \
          * then on y. */                                                        \
         shared uint near_cost[${const int: 4 * bpg}];                           \
@@ -1213,7 +1213,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         ivec2 prior_seed(ivec2 blk) {                                           \
             ivec2 p = clamp(blk, ivec2(0), prior_size - 1);                     \
             vec2 mv = texelFetch($prior, p, 0).xy;                              \
-            @if (prior_inv) {                                                   \
+            @if (is_prior_inverted) {                                           \
                 /* The prior field maps its blocks onto the frame of this       \
                  * search. Find the block that lands on this one, i.e. solve    \
                  * `pos = q + mv(q)` for `q`, by fixed point iteration. */      \
@@ -1224,7 +1224,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                     mv = texelFetch($prior, q, 0).xy;                           \
                 }                                                               \
             @}                                                                  \
-            @if (prior_neg)                                                     \
+            @if (is_prior_negated)                                              \
                 mv = -mv;                                                       \
             return ivec2(round(mv));                                            \
         }                                                                       \
@@ -1286,7 +1286,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
             ssd = uint(float(ssd) * scale);                                     \
             sum = int(float(sum) * scale);                                      \
         }                                                                       \
-        @if (top)                                                               \
+        @if (is_top)                                                            \
             ssd = zero_mean_ssd(ssd, sum);                                      \
         return ssd;                                                             \
     }                                                                           \
@@ -1356,7 +1356,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         if (c0 < ${const int: parts}) {                                         \
             for (int i = 0; i < ${const int: nseed}; i++) {                     \
                 $put_sum2(b, c0, i, psum2[i]);                                  \
-                @if (top)                                                       \
+                @if (is_top)                                                    \
                     $put_sum(b, c0, i, psum[i]);                                \
             }                                                                   \
         }                                                                       \
@@ -1384,7 +1384,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         uint best_ssd = 0xFFFFFFFFu;                                            \
         for (int i = 0; i < ${const int: nseed}; i++) {                         \
             uint ssd = $total_sum2(b, i);                                       \
-            @if (top)                                                           \
+            @if (is_top)                                                        \
                 ssd = zero_mean_ssd(ssd, $total_sum(b, i));                     \
             if (ssd < best_ssd) {                                               \
                 best_ssd = ssd;                                                 \
@@ -1438,7 +1438,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         atomicMin(best_rank[b], rank);                                          \
     barrier();                                                                  \
     ivec2 winner = $cand(int(best_rank[b]));                                    \
-    @if (base) {                                                                \
+    @if (is_base) {                                                             \
         for (int i = c0; i < 4; i += ${const int: tpb}) {                       \
             ivec2 adj = winner + (2 * (i % 2) - 1) * ivec2(1 - i / 2, i / 2);   \
             near_cost[4 * b + i] = window_ssd(b, adj + ${const int: wr});       \
@@ -1447,7 +1447,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     @}                                                                          \
     if (c0 == 0 && all(lessThan(blk, grid_size))) {                             \
         vec2 mv = vec2(seed + winner);                                          \
-        @if (base) {                                                            \
+        @if (is_base) {                                                         \
             /* Move to the vertex of the parabola through the cost of the       \
              * winner and of its two neighbours, separately for each axis. It   \
              * is within half a pixel if the winner is the lowest of the three, \
@@ -1487,8 +1487,8 @@ static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const struct motion_dir *dir = &obj->dir[d];
     pl_tex prev_tex = dir->input.elem[level];
     pl_tex next_tex = obj->dir[!d].input.elem[level];
-    const bool top = level == dir->input.num - 1;
-    pl_buf gain_buf = top ? NULL : dir->gain;
+    const bool is_top = level == dir->input.num - 1;
+    pl_buf gain_buf = is_top ? NULL : dir->gain;
 
     const int bs     = obj->params.block_size_coarse;
     const int grid_w = s->output->params.w, grid_h = s->output->params.h;
