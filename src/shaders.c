@@ -1076,8 +1076,7 @@ ident_t sh_tex_load_block(pl_shader sh, int bw, int bh, uint8_t comps,
 #pragma GLSLH                                                                   \
     void $fn(ivec2 pos, out ${vecType: comps} v[${const int: bw * bh}])         \
     {                                                                           \
-        ivec2 tex_range = ivec2(${const int: tpars->w - 1},                     \
-                                ${const int: tpars->h - 1});                    \
+        ivec2 tex_range = ivec2(${int: tpars->w - 1}, ${int: tpars->h - 1});    \
         for (int i = 0; i < ${const int: bw * bh}; i++) {                       \
             ivec2 p = pos + ivec2(i % ${const int: bw}, i / ${const int: bw});  \
             p = clamp(p, ivec2(0), tex_range);                                  \
@@ -1110,8 +1109,8 @@ ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
     $type $fn(ivec2 pos)                                                        \
     {                                                                           \
         @if (gather) {                                                          \
-            vec2 coord = vec2(pos + 1) * vec2(${const float: 1.0f / tpars->w},  \
-                                              ${const float: 1.0f / tpars->h}); \
+            vec2 coord = vec2(pos + 1) * vec2(${float: 1.0f / tpars->w},        \
+                                              ${float: 1.0f / tpars->h});       \
             @if (n == 1) {                                                      \
                 @if (comp[0] == 0) {                                            \
                     return textureGather($tex, coord).wzxy;                     \
@@ -1125,8 +1124,7 @@ ident_t sh_tex_quad(pl_shader sh, uint8_t comps, ident_t tex,
                     textureGather($tex, coord, ${const int: comp[1]}).wzxy);    \
             @}                                                                  \
         @} else {                                                               \
-            ivec2 tex_range = ivec2(${const int: tpars->w - 1},                 \
-                                    ${const int: tpars->h - 1});                \
+            ivec2 tex_range = ivec2(${int: tpars->w - 1}, ${int: tpars->h - 1});\
             ivec2 p0 = clamp(pos, ivec2(0), tex_range);                         \
             ivec2 p1 = clamp(pos + 1, ivec2(0), tex_range);                     \
             ivec2 p10 = ivec2(p1.x, p0.y), p01 = ivec2(p0.x, p1.y);             \
