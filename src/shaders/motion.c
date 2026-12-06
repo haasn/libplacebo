@@ -910,7 +910,6 @@ static bool motion_gain_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int tex_w   = prev_tex->params.w, tex_h  = prev_tex->params.h;
     const int grid_w  = s->input->params.w, grid_h = s->input->params.h;
     const int threads = 64;
-    const float fbs = bs;
 
     // SSD of a block at which a block without any texture counts half: a
     // mean squared error of 4 code values (8 bit) per pixel.
@@ -939,35 +938,37 @@ static bool motion_gain_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
     // clang-format off
 #pragma GLSL /* motion_gain_pass */                                             \
+    const int bs    = ${const int: bs};                                         \
+    vec2 tex_size   = vec2(${int: tex_w}, ${int: tex_h});                       \
+    ivec2 grid_size = ivec2(${int: grid_w}, ${int: grid_h});                    \
     int tid = int(gl_LocalInvocationIndex);                                     \
-    vec2 tex_size = vec2(${int: tex_w}, ${int: tex_h});                         \
     vec2 sum = vec2(0.0);                                                       \
     /* A single work group shares all blocks among its threads. */              \
-    int num_blocks = ${int: grid_w * grid_h};                                   \
+    int num_blocks = grid_size.x * grid_size.y;                                 \
     for (int i = tid; i < num_blocks; i += ${const int: threads}) {             \
-        ivec2 flow_pos = ivec2(i % ${int: grid_w}, i / ${int: grid_w});         \
+        ivec2 flow_pos = ivec2(i % grid_size.x, i / grid_size.x);               \
         vec2 mv = texelFetch($flow_in, flow_pos, 0).xy;                         \
-        vec2 luma_base = vec2(flow_pos * ${const int: bs});                     \
+        vec2 luma_base = vec2(flow_pos * bs);                                   \
         vec2 to = luma_base + mv;                                               \
-        vec2 end = max(luma_base, to) + ${const float: fbs};                    \
+        vec2 end = max(luma_base, to) + float(bs);                              \
         if (any(lessThan(to, vec2(0.0))) || any(greaterThan(end, tex_size)))    \
             continue;                                                           \
                                                                                 \
         vec2 mean = vec2(0.0);                                                  \
-        for (int j = 0; j < ${const int: bs * bs}; j++) {                       \
-            ivec2 off = ivec2(j % ${const int: bs}, j / ${const int: bs});      \
+        for (int j = 0; j < bs * bs; j++) {                                     \
+            ivec2 off = ivec2(j % bs, j / bs);                                  \
             vec2 luma_pos = luma_base + vec2(off);                              \
             mean.x += texelFetch($prev, ivec2(luma_pos), 0).r;                  \
             vec2 uv = (luma_pos + 0.5 + mv) / tex_size;                         \
             mean.y += textureLod($next, uv, 0.0).r;                             \
         }                                                                       \
-        mean /= ${const float: fbs * fbs};                                      \
+        mean /= float(bs * bs);                                                 \
                                                                                 \
         /* How far the textures of the two blocks differ, relative to how much  \
          * texture there is. */                                                 \
         float ssd = 0.0, energy = 0.0;                                          \
-        for (int j = 0; j < ${const int: bs * bs}; j++) {                       \
-            ivec2 off = ivec2(j % ${const int: bs}, j / ${const int: bs});      \
+        for (int j = 0; j < bs * bs; j++) {                                     \
+            ivec2 off = ivec2(j % bs, j / bs);                                  \
             vec2 luma_pos = luma_base + vec2(off);                              \
             float r = texelFetch($prev, ivec2(luma_pos), 0).r - mean.x;         \
             vec2 uv = (luma_pos + 0.5 + mv) / tex_size;                         \
@@ -1065,8 +1066,6 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // Total size of tile.
     const int ref_w = bpgx * bs, ref_h = bpgy * bs;
 
-    const float block_px = bs * bs;
-
     const struct motion_shmem_layout shmem =
         motion_compute_shmem_layout(bs, r, bpgx, bpgy, nseed, is_base, is_top);
     const int win          = shmem.win;
@@ -1143,7 +1142,6 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int rank_prior = seeds.rank[MOTION_SEED_PRIOR];
     const bool is_prior_negated = prior_kind != MOTION_PRIOR_SAME;
     const bool is_prior_inverted = prior_kind == MOTION_PRIOR_INVERT;
-    const float fbs = bs;
     ident_t prior = NULL_IDENT;
     if (has_prior) {
         prior = bind_tex(sh, "prior", prior_tex);
@@ -1169,24 +1167,35 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
      * TODO: see if we can convert to int8 luma beforehand, or if we can pack   \
      * multiple texels into a single load or shared memory bank. */             \
                                                                                 \
+    const int bs           = ${const int: bs};                                  \
+    const int tpb          = ${const int: tpb};                                 \
+    const int nseed        = ${const int: nseed};                               \
+    const int wr           = ${const int: wr};                                  \
+    const int win          = ${const int: win};                                 \
+    const int win_stride   = ${const int: win_stride};                          \
+    const int block_stride = ${const int: block_stride};                        \
+    const ivec2 tile_size  = ivec2(${const int: bpgx}, ${const int: bpgy});     \
+    const int bpg          = ${const int: bpg};                                 \
+    const int ref_w        = ${const int: ref_w};                               \
+    const int ref_h        = ${const int: ref_h};                               \
+                                                                                \
     ivec2 tex_size    = ivec2(${int: tex_w}, ${int: tex_h});                    \
     ivec2 grid_size   = ivec2(${int: grid_w}, ${int: grid_h});                  \
     ivec2 parent_size = ivec2(${int: parent_w}, ${int: parent_h});              \
     ivec2 prior_size  = ivec2(${int: prior_w}, ${int: prior_h});                \
-    const ivec2 tile_size = ivec2(${const int: bpgx}, ${const int: bpgy});      \
                                                                                 \
     /* All pixels of the tile in the reference frame. */                        \
-    shared int sRef[${const int: ref_w * ref_h}];                               \
+    shared int sRef[ref_w * ref_h];                                             \
     /* Search windows in the target frame for each block of the tile. */        \
-    shared int sTgt[${const int: bpg * block_stride}];                          \
+    shared int sTgt[bpg * block_stride];                                        \
     /* Minimum cost of all candidates for each block. */                        \
-    shared uint best_cost[${const int: bpg}];                                   \
+    shared uint best_cost[bpg];                                                 \
     /* Deterministic tie breaking rank. */                                      \
-    shared uint best_rank[${const int: bpg}];                                   \
+    shared uint best_rank[bpg];                                                 \
     @if (is_base) {                                                             \
         /* Cost one pixel before and after the winner of each block, on x and   \
          * then on y. */                                                        \
-        shared uint near_cost[${const int: 4 * bpg}];                           \
+        shared uint near_cost[4 * bpg];                                         \
         int luma8b(float x) {                                                   \
             return int(round(clamp(x, 0.0, 1.0) * 255.0));                      \
         }                                                                       \
@@ -1219,9 +1228,9 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                 /* The prior field maps its blocks onto the frame of this       \
                  * search. Find the block that lands on this one, i.e. solve    \
                  * `center = q + mv(q)` for `q`, by fixed point iteration. */   \
-                vec2 center = (vec2(flow_pos) + 0.5) * ${const float: fbs};     \
+                vec2 center = (vec2(flow_pos) + 0.5) * float(bs);               \
                 for (int i = 0; i < 2; i++) {                                   \
-                    ivec2 q = ivec2(floor((center - mv) / ${const float: fbs}));\
+                    ivec2 q = ivec2(floor((center - mv) / float(bs)));          \
                     q = clamp(q, ivec2(0), prior_size - 1);                     \
                     mv = texelFetch($prior, q, 0).xy;                           \
                 }                                                               \
@@ -1243,7 +1252,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     /* The SSD of a block without the difference of the two blocks' means,      \
      * from the sum of its differences: sum((d - mean(d))^2). */                \
     uint zero_mean_ssd(uint ssd, int sum) {                                     \
-        float dc = float(sum) * float(sum) / ${const float: block_px};          \
+        float dc = float(sum) * float(sum) / float(bs * bs);                    \
         return ssd - min(ssd, uint(dc));                                        \
     }                                                                           \
                                                                                 \
@@ -1260,17 +1269,17 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     /* Sum of squared differences between reference block `b` and the block     \
      * at `offset` within its search window in shared memory. */                \
     uint window_ssd(int b, ivec2 offset) {                                      \
-        const int bs2 = ${const int: bs * bs};                                  \
-        int bx = b % ${const int: bpgx};                                        \
-        int by = b / ${const int: bpgx};                                        \
-        int ref_base = (by * ${const int: ref_w} + bx) * ${const int: bs};      \
-        int tgt_base = b * ${const int: block_stride} + offset.x;               \
+        const int bs2 = bs * bs;                                                \
+        int bx = b % tile_size.x;                                               \
+        int by = b / tile_size.x;                                               \
+        int ref_base = (by * ref_w + bx) * bs;                                  \
+        int tgt_base = b * block_stride + offset.x;                             \
         uint ssd = 0u;                                                          \
         int sum = 0, n = 0;                                                     \
-        for (int i = 0; i < ${const int: bs}; i++) {                            \
-            int ref_row = ref_base + i * ${const int: ref_w};                   \
-            int tgt_row = tgt_base + (offset.y + i) * ${const int: win_stride}; \
-            for (int j = 0; j < ${const int: bs}; j++) {                        \
+        for (int i = 0; i < bs; i++) {                                          \
+            int ref_row = ref_base + i * ref_w;                                 \
+            int tgt_row = tgt_base + (offset.y + i) * win_stride;               \
+            for (int j = 0; j < bs; j++) {                                      \
                 int t = sTgt[tgt_row + j];                                      \
                 int inside = int(t >= 0);                                       \
                 int diff = (sRef[ref_row + j] - t) * inside;                    \
@@ -1318,16 +1327,16 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // clang-format off
 #pragma GLSL /* motion_search_pass */                                           \
     uint tid = gl_LocalInvocationIndex;                                         \
-    int b  = int(tid) / ${const int: tpb};  /* block within the tile */         \
-    int c0 = int(tid) % ${const int: tpb};  /* first candidate of thread */     \
+    int b  = int(tid) / tpb;  /* block within the tile */                       \
+    int c0 = int(tid) % tpb;  /* first candidate of thread */                   \
     /* The block of pixels within the window this thread will search. */        \
-    int bx = b % ${const int: bpgx};                                            \
-    int by = b / ${const int: bpgx};                                            \
+    int bx = b % tile_size.x;                                                   \
+    int by = b / tile_size.x;                                                   \
     ivec2 tile = ivec2(gl_WorkGroupID.xy) * tile_size;                          \
     /* The index of this thread's block of pixels within the grid of blocks. */ \
     ivec2 flow_pos = tile + ivec2(bx, by);                                      \
                                                                                 \
-    if (tid < ${const uint: bpg}) {                                             \
+    if (tid < uint(bpg)) {                                                      \
         best_cost[tid] = 0xFFFFFFFFu;                                           \
         best_rank[tid] = 0xFFFFFFFFu;                                           \
     }                                                                           \
@@ -1337,26 +1346,26 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
      * has to wait for another. */                                              \
     ivec2 seed = ivec2(0);                                                      \
     @if (nseed > 1) {                                                           \
-        ivec2 sd[${const int: nseed}];                                          \
-        int psum[${const int: nseed}];                                          \
-        uint psum2[${const int: nseed}];                                        \
-        for (int i = 0; i < ${const int: nseed}; i++) {                         \
+        ivec2 sd[nseed];                                                        \
+        int psum[nseed];                                                        \
+        uint psum2[nseed];                                                      \
+        for (int i = 0; i < nseed; i++) {                                       \
             sd[i] = seed_candidate(flow_pos, i);                                \
             psum[i]  = 0;                                                       \
             psum2[i] = 0u;                                                      \
         }                                                                       \
-        const int row_quads = ${const int: bs / 2};                             \
-        for (int j = c0; j < ${const int: units}; j += ${const int: tpb}) {     \
+        const int row_quads = bs / 2;                                           \
+        for (int j = c0; j < bs * bs / 4; j += tpb) {                           \
             ivec2 quad = ivec2(j % row_quads, j / row_quads);                   \
-            ivec2 luma_pos = flow_pos * ${const int: bs} + 2 * quad;            \
+            ivec2 luma_pos = flow_pos * bs + 2 * quad;                          \
             ivec4 ref_px = luma8b($prev_quad(luma_pos));                        \
-            for (int i = 0; i < ${const int: nseed}; i++) {                     \
+            for (int i = 0; i < nseed; i++) {                                   \
                 ivec4 tgt_px = luma8b($gain * $next_quad(luma_pos + sd[i]));    \
                 sqdiff(ref_px, tgt_px, psum[i], psum2[i]);                      \
             }                                                                   \
         }                                                                       \
         if (c0 < ${const int: parts}) {                                         \
-            for (int i = 0; i < ${const int: nseed}; i++) {                     \
+            for (int i = 0; i < nseed; i++) {                                   \
                 $put_sum2(b, c0, i, psum2[i]);                                  \
                 @if (is_top)                                                    \
                     $put_sum(b, c0, i, psum[i]);                                \
@@ -1366,12 +1375,11 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
                                                                                 \
     /* Load block from reference image into shared memory. We clamp coordinates \
      * and pad partial blocks that extend past the image boundaries. */         \
-    const int ref_w         = ${const int: ref_w};                              \
-    const uint ref_quads    = ${const uint: ref_w * ref_h / 4};                 \
+    const uint ref_quads    = uint(ref_w * ref_h / 4);                          \
     const int ref_row_quads = ref_w / 2;                                        \
     for (uint i = tid; i < ref_quads; i += ${const uint: threads}) {            \
         ivec2 elem = 2 * ivec2(int(i) % ref_row_quads, int(i) / ref_row_quads); \
-        ivec4 px = luma8b($prev_quad(tile * ${const int: bs} + elem));          \
+        ivec4 px = luma8b($prev_quad(tile * bs + elem));                        \
         int j = elem.y * ref_w + elem.x;                                        \
         sRef[j]             = px.x;                                             \
         sRef[j + 1]         = px.y;                                             \
@@ -1384,7 +1392,7 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     @if (nseed > 1) {                                                           \
         barrier();                                                              \
         uint best_ssd = 0xFFFFFFFFu;                                            \
-        for (int i = 0; i < ${const int: nseed}; i++) {                         \
+        for (int i = 0; i < nseed; i++) {                                       \
             uint ssd = $total_sum2(b, i);                                       \
             @if (is_top)                                                        \
                 ssd = zero_mean_ssd(ssd, $total_sum(b, i));                     \
@@ -1398,12 +1406,11 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     /* Load the search window of this thread's block from the target image into \
      * shared memory. Pad rows of the search window in shared memory to avoid   \
      * bank conflicts. */                                                       \
-    ivec2 luma_base = flow_pos * ${const int: bs} + seed - ${const int: wr};    \
-    int win_base    = b * ${const int: block_stride};                           \
-    const int win_quads     = ${const int: win * win / 4};                      \
-    const int win_row_quads = ${const int: win / 2};                            \
-    const int win_stride    = ${const int: win_stride};                         \
-    for (int i = c0; i < win_quads; i += ${const int: tpb}) {                   \
+    ivec2 luma_base = flow_pos * bs + seed - wr;                                \
+    int win_base    = b * block_stride;                                         \
+    const int win_quads     = win * win / 4;                                    \
+    const int win_row_quads = win / 2;                                          \
+    for (int i = c0; i < win_quads; i += tpb) {                                 \
         ivec2 elem = 2 * ivec2(i % win_row_quads, i / win_row_quads);           \
         ivec4 px = luma8b($gain * $next_quad(luma_base + elem));                \
         /* Mark offscreen pixels (via the sign bit) */                          \
@@ -1419,10 +1426,10 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     /* Compute the sum of squared differences (SSD) of all candidates of each   \
      * block. One thread loads all elements of a given candidate. */            \
     uint best = 0xFFFFFFFFu, rank = 0xFFFFFFFFu;                                \
-    for (int c = c0; c < ${const int: ncand}; c += ${const int: tpb}) {         \
+    for (int c = c0; c < ${const int: ncand}; c += tpb) {                       \
         ivec2 cand_offset = $cand(c);                                           \
         /* Change the candidate offset into coordinates within the window */    \
-        cand_offset += ${const int: wr};                                        \
+        cand_offset += wr;                                                      \
         uint ssd = window_ssd(b, cand_offset);                                  \
         /* For when a thread computes SSD of multiple candidates. */            \
         /* Strictly lower, so the order of candidates breaks ties. */           \
@@ -1441,9 +1448,9 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     barrier();                                                                  \
     ivec2 winner = $cand(int(best_rank[b]));                                    \
     @if (is_base) {                                                             \
-        for (int i = c0; i < 4; i += ${const int: tpb}) {                       \
+        for (int i = c0; i < 4; i += tpb) {                                     \
             ivec2 adj = winner + (2 * (i % 2) - 1) * ivec2(1 - i / 2, i / 2);   \
-            near_cost[4 * b + i] = window_ssd(b, adj + ${const int: wr});       \
+            near_cost[4 * b + i] = window_ssd(b, adj + wr);                     \
         }                                                                       \
         barrier();                                                              \
     @}                                                                          \
@@ -1500,7 +1507,6 @@ static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     // other row of a block tells the candidates apart as well as all of them,
     // so each thread takes half of an even row.
     const int gx = PL_CLAMP(64 / bs, 1, 8), gy = 4;
-    const int span = bs / 2;
     const int bw = gx * bs, bh = gy;
     const size_t shmem = bw * bh * 8 * sizeof(float);
 
@@ -1529,14 +1535,16 @@ static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
     // clang-format off
 #pragma GLSL /* motion_smooth_pass */                                           \
+    const int bs           = ${const int: bs};                                  \
+    const int span         = bs / 2;                                            \
+    const ivec2 group_size = ivec2(${const int: gx}, ${const int: gy});         \
     ivec2 grid_size = ivec2(${int: grid_w}, ${int: grid_h});                    \
     ivec2 tex_size  = ivec2(${int: tex_w}, ${int: tex_h});                      \
-    const ivec2 group_size = ivec2(${const int: gx}, ${const int: gy});         \
     ivec2 tid       = ivec2(gl_LocalInvocationID.xy);                           \
-    int row         = tid.x % ${const int: bs};                                 \
-    ivec2 group_pos = ivec2(tid.x / ${const int: bs}, tid.y);                   \
+    int row         = tid.x % bs;                                               \
+    ivec2 group_pos = ivec2(tid.x / bs, tid.y);                                 \
     ivec2 flow_pos  = ivec2(gl_WorkGroupID.xy) * group_size + group_pos;        \
-    int group       = tid.y * ${const int: gx} + tid.x / ${const int: bs};      \
+    int group       = tid.y * group_size.x + tid.x / bs;                        \
                                                                                 \
     /* The 3x3 neighbourhood around this block, clamped. */                     \
     vec2 mv[9];                                                                 \
@@ -1551,9 +1559,9 @@ static bool motion_smooth_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     float ssd[8];                                                               \
     for (int k = 0; k < 8; k++)                                                 \
         ssd[k] = 0.0;                                                           \
-    for (int j = 0; j < ${const int: span}; j++) {                              \
-        ivec2 off = ivec2(j + (row & 1) * ${const int: span}, row & ~1);        \
-        ivec2 luma_pos = min(flow_pos * ${const int: bs} + off, tex_size - 1);  \
+    for (int j = 0; j < span; j++) {                                            \
+        ivec2 off = ivec2(j + (row & 1) * span, row & ~1);                      \
+        ivec2 luma_pos = min(flow_pos * bs + off, tex_size - 1);                \
         float r = texelFetch($prev, luma_pos, 0).r;                             \
         vec2 center = vec2(luma_pos) + vec2(0.5);                               \
         for (int k = 0; k < 8; k++) {                                           \
@@ -1640,6 +1648,10 @@ motion_refine_4x4_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
     // clang-format off
 #pragma GLSL /* motion_refine_4x4_pass */                                       \
+    const int bs    = ${const int: bs};                                         \
+    const int sub   = ${const int: sub};                                        \
+    const int win   = ${const int: win};                                        \
+    const int ncand = ${const int: ncand};                                      \
     ivec2 tex_size  = ivec2(${int: tex_w}, ${int: tex_h});                      \
     ivec2 grid_size = ivec2(${int: grid_w}, ${int: grid_h});                    \
     ivec2 sub_size  = ivec2(${int: sub_w}, ${int: sub_h});                      \
@@ -1647,14 +1659,14 @@ motion_refine_4x4_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
     if (all(lessThan(flow_pos, sub_size))) {                                    \
         /* Origin of the sub-block in the frame, and the block its centre is    \
          * in. */                                                               \
-        ivec2 luma_base = flow_pos * ${const int: sub};                         \
-        ivec2 center    = min(luma_base + ${const int: sub / 2}, tex_size - 1); \
-        ivec2 in_pos    = center / ${const int: bs};                            \
-        float ref_px[${const int: win * win}];                                  \
+        ivec2 luma_base = flow_pos * sub;                                       \
+        ivec2 center    = min(luma_base + sub / 2, tex_size - 1);               \
+        ivec2 in_pos    = center / bs;                                          \
+        float ref_px[win * win];                                                \
         $load_block(luma_base - 1, ref_px);                                     \
                                                                                 \
         /* The own block first, then its neighbours, then the far rings. */     \
-        const ivec2 cand[${const int: ncand}] = ivec2[${const int: ncand}](     \
+        const ivec2 cand[ncand] = ivec2[ncand](                                 \
             ivec2( 0,  0),                                                      \
             ivec2(-1, -1), ivec2( 0, -1), ivec2( 1, -1), ivec2(-1,  0),         \
             ivec2( 1,  0), ivec2(-1,  1), ivec2( 0,  1), ivec2( 1,  1)          \
@@ -1669,7 +1681,7 @@ motion_refine_4x4_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         const float scale  = ${const float: 255.0f / (win * win)};              \
         vec2 best = vec2(0.0), own = vec2(0.0), last = vec2(0.0);               \
         float best_cost = 1e9;                                                  \
-        for (int k = 0; k < ${const int: ncand}; k++) {                         \
+        for (int k = 0; k < ncand; k++) {                                       \
             /* The others pay the margin: none can beat what is within it. */   \
             if (k > 0 && best_cost <= margin)                                   \
                 break;                                                          \
@@ -1841,18 +1853,19 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
     // clang-format off
 #pragma GLSL /* motion_fill_inline */                                           \
+    const int bs      = ${const int: bs};                                       \
     vec2 tex_size     = vec2(${int: tex_w}, ${int: tex_h});                     \
     ivec2 grid_size   = ivec2(${int: grid_w}, ${int: grid_h});                  \
     ivec2 parent_size = ivec2(${int: parent_w}, ${int: parent_h});              \
     ivec2 flow_pos = ivec2(gl_GlobalInvocationID.xy);                           \
     if (all(lessThan(flow_pos, grid_size))) {                                   \
         vec2 mv = texelFetch($flow_in, flow_pos, 0).xy;                         \
-        vec2 to = (vec2(flow_pos) + 0.5) * ${const float: (float) bs} + mv;     \
+        vec2 to = (vec2(flow_pos) + 0.5) * float(bs) + mv;                      \
                                                                                 \
         /* How close the vectors of the other direction around where the        \
          * vector lands come to leading back. */                                \
         float dist = 1e30;                                                      \
-        ivec2 other_base = ivec2(floor(to / ${const float: (float) bs} - 0.5)); \
+        ivec2 other_base = ivec2(floor(to / float(bs) - 0.5));                  \
         for (int k = 0; k < 4; k++) {                                           \
             ivec2 off = ivec2(k & 1, k >> 1);                                   \
             ivec2 other_pos = clamp(other_base + off, ivec2(0), grid_size - 1); \
@@ -1992,7 +2005,8 @@ static bool motion_global_hist_pass(pl_dispatch dispatch,
 
     // clang-format off
 #pragma GLSLH /* motion_global_hist_pass */                                     \
-    shared uint s_hist[2][${const int: MOTION_GLOBAL_BINS}];
+    const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
+    shared uint s_hist[2][bins];
 
 #pragma GLSL /* motion_global_hist_pass */                                      \
     /* One thread per bin. */                                                   \
@@ -2005,15 +2019,15 @@ static bool motion_global_hist_pass(pl_dispatch dispatch,
     if (all(lessThan(flow_pos, grid_size))) {                                   \
         vec2 mv = texelFetch($flow_in, flow_pos, 0).xy;                         \
         /* Shift mv in [-128, 128] to bin index in [0, 256). */                 \
-        ivec2 bin = ivec2(round(mv)) + ${const int: MOTION_GLOBAL_BINS / 2};    \
-        bin = clamp(bin, ivec2(0), ivec2(${const int: MOTION_GLOBAL_BINS - 1}));\
+        ivec2 bin = ivec2(round(mv)) + bins / 2;                                \
+        bin = clamp(bin, ivec2(0), ivec2(bins - 1));                            \
         atomicAdd(s_hist[0][bin.x], 1u);                                        \
         atomicAdd(s_hist[1][bin.y], 1u);                                        \
     }                                                                           \
     barrier();                                                                  \
                                                                                 \
     for (int c = 0; c < 2; c++) {                                               \
-        int g = c * ${const int: MOTION_GLOBAL_BINS} + tid;                     \
+        int g = c * bins + tid;                                                 \
         if (s_hist[c][tid] != 0u) /* prefer branching over unnecessary atomic */\
             atomicAdd(global_hist[g], s_hist[c][tid]);                          \
     }
@@ -2052,13 +2066,14 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
 
     // clang-format off
 #pragma GLSLH /* motion_global_median_pass */                                   \
-    shared uint s_hist[2][${const int: MOTION_GLOBAL_BINS}];
+    const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
+    shared uint s_hist[2][bins];
 
 #pragma GLSL /* motion_global_median_pass */                                    \
     /* One thread per bin for loading and clearing the histogram. */            \
     int tid = int(gl_LocalInvocationIndex);                                     \
     for (int c = 0; c < 2; c++) {                                               \
-        int g = c * ${const int: MOTION_GLOBAL_BINS} + tid;                     \
+        int g = c * bins + tid;                                                 \
         s_hist[c][tid] = global_hist[g];                                        \
         global_hist[g] = 0u;                                                    \
     }                                                                           \
@@ -2068,13 +2083,13 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     if (tid < 2) {                                                              \
         uint sum = 0u;                                                          \
         int i = 0;                                                              \
-        for (; i < ${const int: MOTION_GLOBAL_BINS}; i++) {                     \
+        for (; i < bins; i++) {                                                 \
             sum += s_hist[tid][i];                                              \
             if (sum > ${const uint: num / 2})                                   \
                 break;                                                          \
         }                                                                       \
         /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
-        float mv = float(i - ${const int: MOTION_GLOBAL_BINS / 2});             \
+        float mv = float(i - bins / 2);                                         \
         @if (d == FWD) {                                                        \
             global_mv_fwd[tid] = mv;                                            \
             if (tid == 0)                                                       \
@@ -2834,8 +2849,9 @@ static bool frame_interp_map(pl_shader sh,
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (visualize map) */                       \
-    float f = 1.0 - textureLod($fwd, $pos, 0.0)[${const int: comp}];            \
-    float b = 1.0 - textureLod($bwd, $pos, 0.0)[${const int: comp}];            \
+    const int comp = ${const int: comp};                                        \
+    float f = 1.0 - textureLod($fwd, $pos, 0.0)[comp];                          \
+    float b = 1.0 - textureLod($bwd, $pos, 0.0)[comp];                          \
     vec4 color = vec4(f * vec3(1.0, 0.0, 0.5) + b * vec3(0.0, 1.0, 0.5), 1.0);
     // clang-format on
 
