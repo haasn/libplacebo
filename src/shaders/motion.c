@@ -115,7 +115,7 @@ struct sh_motion_obj {
 
     // --- Temporary buffers used only within a motion estimation call
     struct {
-        pl_buf hist;          // Histogram for global motion estimation
+        pl_buf sums;          // Sums of the global motion fit
     } scratch;
 
     // --- Other cached / persistent GPU objects
@@ -302,16 +302,16 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // win, and the less of it is mixed in.
 #define MOTION_INPAINT_FALLOFF 16.0f
 
-// Total number of bins considered when creating the histogram of global
-// motion. NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
-// `MOTION_GLOBAL_BINS-1`], the global motion is clamped.
-#define MOTION_GLOBAL_BINS 256
+// Number of sums of the least squares fit of the global motion, see
+// `global_sums_var`
+#define MOTION_GLOBAL_SUMS 12
 
-// The shader that creates the histogram of motion uses a workgroup with the
-// dimensions (`MOTION_GLOBAL_BINS`, `MOTION_GLOBAL_BINS`)
+// Fixed point scale of the sums of the global motion fit. Integer atomics keep
+// the sums independent of the order of the blocks.
+#define MOTION_GLOBAL_SCALE (1 << 28)
+
+// Side length of the work groups of `motion_global_sum_pass`
 #define MOTION_GLOBAL_WORKGROUP_DIM 16
-pl_static_assert(MOTION_GLOBAL_WORKGROUP_DIM *MOTION_GLOBAL_WORKGROUP_DIM ==
-                 MOTION_GLOBAL_BINS);
 
 // The different seed candidates that the motion search will consider, in the
 // order that breaks ties.
@@ -534,7 +534,7 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
     }
     for (int i = 0; i < obj->textures.num; i++)
         pl_pyramid_destroy(gpu, &obj->textures.elem[i]);
-    pl_buf_destroy(gpu, &obj->scratch.hist);
+    pl_buf_destroy(gpu, &obj->scratch.sums);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
     memset(obj, 0, sizeof(*obj));
@@ -1933,29 +1933,30 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
-// Two contiguous histograms describing the global motion in the frame.
-// One histogram for each component of the motion vector (x,y).
-static const struct pl_buffer_var global_hist_var = {
+// The sums of the least squares fit of the global motion model, in this order:
+// the upper triangle of the normal matrix of the basis (1, x, y), then its
+// products with either component of the motion vectors.
+static const struct pl_buffer_var global_sums_var = {
     .var = {
-        .name  = "global_hist",
-        .type  = PL_VAR_UINT,
+        .name  = "global_sums",
+        .type  = PL_VAR_SINT,
         .dim_v = 1,
         .dim_m = 1,
-        .dim_a = 2 * MOTION_GLOBAL_BINS,
+        .dim_a = MOTION_GLOBAL_SUMS,
     },
     .layout = {
         .offset = 0,
-        .size   = 2 * MOTION_GLOBAL_BINS * sizeof(uint32_t),
-        .stride = sizeof(uint32_t),
+        .size   = MOTION_GLOBAL_SUMS * sizeof(int32_t),
+        .stride = sizeof(int32_t),
     },
 };
 
-// Reusable helper to create global motion and histogram scratch buffers.
+// Reusable helper to create global motion and scratch buffers.
 static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size,
                               bool host_readable)
 {
     // .initial_data doesn't care if it is larger than .size
-    static const uint32_t zero[2 * MOTION_GLOBAL_BINS] = { 0 };
+    static const uint32_t zero[16] = { 0 };
     pl_assert(size <= sizeof(zero));
     *buf = pl_buf_create(
         gpu, pl_buf_params(.size = size, .storable = true,
@@ -1975,56 +1976,76 @@ static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size,
     return true;
 }
 
-// Create a histogram of motion from the blocks of `s->input` into `hist`.
-// NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
-// `MOTION_GLOBAL_BINS-1`], the global motion is clamped.
+// Adds the blocks of `s->input` to the sums of the global motion fit, weighted
+// by their quality. Positions and vectors are relative to the center of the
+// frame, in units of half its longer side, which keeps the sums well
+// conditioned.
 static bool motion_global_sum_pass(pl_dispatch dispatch,
                                    struct sh_motion_obj *obj,
                                    const struct stage *s)
 {
-    pl_buf hist = obj->scratch.hist;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const int dim = MOTION_GLOBAL_WORKGROUP_DIM;
-    const size_t shmem = 2 * MOTION_GLOBAL_BINS * sizeof(uint32_t);
+    const float norm = 2.0f / PL_MAX(obj->frame_w, obj->frame_h);
+    // The sums are means, so that they cannot overflow
+    const float scale = (float) MOTION_GLOBAL_SCALE / (grid_w * grid_h);
 
-    pl_shader sh = pass_begin(dispatch, dim, dim, shmem,
-                              "global motion histogram (%dx%d blocks)", grid_w,
+    pl_shader sh = pass_begin(dispatch, dim, dim,
+                              MOTION_GLOBAL_SUMS * sizeof(int32_t),
+                              "global motion sums (%dx%d blocks)", grid_w,
                               grid_h);
     if (!sh)
         return false;
 
+    const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
-    bind_buf(sh, "global_hist_buf", hist, PL_DESC_ACCESS_READWRITE,
-             &global_hist_var, 1);
+    bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
+             &global_sums_var, 1);
 
     // clang-format off
 #pragma GLSLH /* motion_global_sum_pass */                                      \
-    const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
-    shared uint s_hist[2][bins];
+    const int num_sums = ${const int: MOTION_GLOBAL_SUMS};                      \
+    shared int s_sums[num_sums];
 
 #pragma GLSL /* motion_global_sum_pass */                                       \
-    /* One thread per bin. */                                                   \
     int tid = int(gl_LocalInvocationIndex);                                     \
-    s_hist[0][tid] = s_hist[1][tid] = 0u; /* zero shared memory */              \
+    if (tid < num_sums)                                                         \
+        s_sums[tid] = 0;                                                        \
     barrier();                                                                  \
                                                                                 \
     ivec2 grid_size = ivec2(${int: grid_w}, ${int: grid_h});                    \
-    ivec2 flow_pos = ivec2(gl_GlobalInvocationID.xy);                           \
-    if (all(lessThan(flow_pos, grid_size))) {                                   \
-        vec2 mv = texelFetch($flow_in, flow_pos, 0).xy;                         \
-        /* Shift mv in [-128, 128] to bin index in [0, 256). */                 \
-        ivec2 bin = ivec2(round(mv)) + bins / 2;                                \
-        bin = clamp(bin, ivec2(0), ivec2(bins - 1));                            \
-        atomicAdd(s_hist[0][bin.x], 1u);                                        \
-        atomicAdd(s_hist[1][bin.y], 1u);                                        \
+    ivec2 flow_pos  = ivec2(gl_GlobalInvocationID.xy);                          \
+    vec2 size       = vec2(${int: obj->frame_w}, ${int: obj->frame_h});         \
+    vec4 flow = texelFetch($flow_in, min(flow_pos, grid_size - ivec2(1)), 0);   \
+    float w = all(lessThan(flow_pos, grid_size)) ? flow.z : 0.0;                \
+    const int bs = ${const int: obj->params.block_size_coarse};                 \
+    const float scale = ${const float: scale};                                  \
+    float norm = ${float: norm};                                                \
+    vec2 lo = vec2(flow_pos * bs);                                              \
+    vec2 hi = min(lo + vec2(bs), size);                                         \
+    vec2 p = (0.5 * (lo + hi) - 0.5 * size) * norm;                             \
+    vec2 mv = flow.xy * norm;                                                   \
+                                                                                \
+    /* Every thread adds to every sum, for the subgroup operations */           \
+    float sums[] = float[](                                                     \
+        w,             w * p.x,        w * p.y,                                 \
+        w * p.x * p.x, w * p.x * p.y,  w * p.y * p.y,                           \
+        w * mv.x,      w * p.x * mv.x, w * p.y * mv.x,                          \
+        w * mv.y,      w * p.x * mv.y, w * p.y * mv.y);                         \
+    for (int i = 0; i < num_sums; i++) {                                        \
+        @if (has_subgroups) {                                                   \
+            /* One thread per sum adds the total of the subgroup */             \
+            float sum = subgroupAdd(sums[i]);                                   \
+            if (uint(i) % gl_SubgroupSize == gl_SubgroupInvocationID)           \
+                atomicAdd(s_sums[i], int(round(sum * scale)));                  \
+        @} else {                                                               \
+            atomicAdd(s_sums[i], int(round(sums[i] * scale)));                  \
+        @}                                                                      \
     }                                                                           \
     barrier();                                                                  \
                                                                                 \
-    for (int c = 0; c < 2; c++) {                                               \
-        int g = c * bins + tid;                                                 \
-        if (s_hist[c][tid] != 0u) /* prefer branching over unnecessary atomic */\
-            atomicAdd(global_hist[g], s_hist[c][tid]);                          \
-    }
+    if (tid < num_sums && s_sums[tid] != 0)                                     \
+        atomicAdd(global_sums[tid], s_sums[tid]);
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
@@ -2034,62 +2055,64 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     ));
 }
 
-// Reads the median from the histogram. Needs to be in a separate shader because
-// the shader that builds the histogram uses many blocks.
-// TODO: estimate a confidence. It is always 1 for now. One approach would be
-// using the proportion of bins in the histogram that are close to the median.
+// Solves the sums for the affine model of the global motion, and clears them
+// for the next fit. Without any blocks to fit, the model is zero motion.
+// TODO: estimate a confidence. It is always 1 for now.
 static bool motion_global_solve_pass(pl_dispatch dispatch,
                                      struct sh_motion_obj *obj,
                                      const struct stage *s)
 {
     const enum dir d = s->dir;
-    pl_tex flow = s->input;
-    pl_buf hist = obj->scratch.hist, out = obj->dir[d].global_flow;
-    const int num = flow->params.w * flow->params.h;
-    const size_t shmem = 2 * MOTION_GLOBAL_BINS * sizeof(uint32_t);
+    const int w = obj->frame_w, h = obj->frame_h;
+    const float norm = 2.0f / PL_MAX(w, h);
 
-    pl_shader sh = pass_begin(dispatch, MOTION_GLOBAL_BINS, 1, shmem,
-                              "global motion median (%d blocks)", num);
+    pl_shader sh = pass_begin(dispatch, 1, 1, 0, "global motion solve");
     if (!sh)
         return false;
 
-    bind_buf(sh, "global_hist_buf", hist, PL_DESC_ACCESS_READWRITE,
-             &global_hist_var, 1);
-    bind_buf(sh, "global_motion_out", out, PL_DESC_ACCESS_WRITEONLY,
-             global_buf_vars, GLOBAL_BUF_NUM_VARS);
+    bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
+             &global_sums_var, 1);
+    bind_buf(sh, "global_motion_out", obj->dir[d].global_flow,
+             PL_DESC_ACCESS_WRITEONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
     // clang-format off
-#pragma GLSLH /* motion_global_solve_pass */                                    \
-    const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
-    shared uint s_hist[2][bins];
-
 #pragma GLSL /* motion_global_solve_pass */                                     \
-    /* One thread per bin for loading and clearing the histogram. */            \
-    int tid = int(gl_LocalInvocationIndex);                                     \
-    for (int c = 0; c < 2; c++) {                                               \
-        int g = c * bins + tid;                                                 \
-        s_hist[c][tid] = global_hist[g];                                        \
-        global_hist[g] = 0u;                                                    \
+    const int num_sums = ${const int: MOTION_GLOBAL_SUMS};                      \
+    const float scale = ${const float: MOTION_GLOBAL_SCALE};                    \
+    float s[num_sums];                                                          \
+    for (int i = 0; i < num_sums; i++) {                                        \
+        s[i] = float(global_sums[i]) / scale;                                   \
+        global_sums[i] = 0;                                                     \
     }                                                                           \
-    barrier();                                                                  \
                                                                                 \
-    /* Single-threaded prefix sum to find the median. */                        \
-    if (tid < 2) {                                                              \
-        uint sum = 0u;                                                          \
-        int i = 0;                                                              \
-        for (; i < bins; i++) {                                                 \
-            sum += s_hist[tid][i];                                              \
-            if (sum > ${uint: num / 2})                                         \
-                break;                                                          \
-        }                                                                       \
-        /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
-        float mv = float(i - bins / 2);                                         \
-        global_off[tid] = mv;                                                   \
-        if (tid == 0) {                                                         \
-            global_mat  = mat2(0.0);                                            \
-            global_conf = 1.0;                                                  \
-        }                                                                       \
-    }
+    /* The normal matrix, which both components share. The ridge (Tikhonov   */ \
+    /* regularization) keeps the slopes near zero where the blocks do not    */ \
+    /* span the frame.                                                       */ \
+    float ridge = 1e-4 * s[0];                                                  \
+    float a00 = s[0],         a01 = s[1], a02 = s[2];                           \
+    float a11 = s[3] + ridge, a12 = s[4], a22 = s[5] + ridge;                   \
+    mat3 adj = mat3(a11 * a22 - a12 * a12,                                      \
+                    a02 * a12 - a01 * a22,                                      \
+                    a01 * a12 - a02 * a11,                                      \
+                    a02 * a12 - a01 * a22,                                      \
+                    a00 * a22 - a02 * a02,                                      \
+                    a01 * a02 - a00 * a12,                                      \
+                    a01 * a12 - a02 * a11,                                      \
+                    a01 * a02 - a00 * a12,                                      \
+                    a00 * a11 - a01 * a01);                                     \
+    float det = a00 * adj[0][0] + a01 * adj[0][1] + a02 * adj[0][2];            \
+    vec3 cx = vec3(0.0), cy = vec3(0.0);                                        \
+    if (s[0] > 1e-6 && det > 0.0) {                                             \
+        cx = adj * vec3(s[6], s[7], s[8]) / det;                                \
+        cy = adj * vec3(s[9], s[10], s[11]) / det;                              \
+    }                                                                           \
+                                                                                \
+    /* From the units of the fit to normalized positions and pixels */          \
+    vec2 half_size = vec2(${const float: 0.5f * w}, ${const float: 0.5f * h});  \
+    global_mat = mat2(cx.y * half_size.x, cy.y * half_size.x,                   \
+                      cx.z * half_size.y, cy.z * half_size.y);                  \
+    global_off = vec2(cx.x, cy.x) / ${const float: norm};                       \
+    global_conf = 1.0;
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
@@ -2509,9 +2532,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     }
 
     if (features & PL_MOTION_GLOBAL) {
-        if (!global_buf_create(gpu, &obj->scratch.hist,
-                               2 * MOTION_GLOBAL_BINS * sizeof(uint32_t),
-                               false))
+        if (!global_buf_create(gpu, &obj->scratch.sums,
+                               MOTION_GLOBAL_SUMS * sizeof(int32_t), false))
             goto error;
 
         for (enum dir d = 0; d < NUM_DIRS; d++) {

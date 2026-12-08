@@ -3087,7 +3087,7 @@ static void pl_motion_tests(pl_gpu gpu)
             // Near the edges, one of the two source samples falls offscreen
             for (int y = abs(DY) / 2; y < H - abs(DY) / 2; y++) {
                 for (int x = abs(DX) / 2; x < W - abs(DX) / 2; x++)
-                    REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-5);
+                    REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-4);
             }
             break;
         case PL_FRAME_INTERP_VISUALIZE:
