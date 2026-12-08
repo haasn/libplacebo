@@ -213,9 +213,9 @@ class ForLoop(BlockStart):
 
 # Represents a @switch block
 class Switch(Statement):
-    def __init__(self, expr, **kwargs):
+    def __init__(self, expr, inner=False, **kwargs):
         super().__init__(**kwargs)
-        self.expr = self.add_var('unsigned', expr=expr)
+        self.expr = expr if inner else self.add_var('unsigned', expr=expr)
 
     def render(self):
         return f'switch ({self.expr}) {{'
@@ -276,6 +276,7 @@ $''')
 
 PATTERN_SWITCH = re.compile(flags=re.VERBOSE, pattern=r'''
 @\s*switch\s*                   # '@switch'
+(?P<inner>@)?                   # optional leading @
 \((?P<expr>.+)\)\s*{            # switch expression
 $''')
 
@@ -293,7 +294,7 @@ PARSERS = {
     PATTERN_ELSEIF:     lambda r, **kw: ElseIf(r['cond'], closing=r['closing'], inner=r['inner'], multiline=r['multiline'], **kw),
     PATTERN_ELSE:       lambda r, **kw: Else(closing=r['closing'], multiline=r['multiline'], **kw),
     PATTERN_FOR:        lambda r, **kw: ForLoop(r['var'], r['op'], r['bound'], multiline=r['multiline'], **kw),
-    PATTERN_SWITCH:     lambda r, **kw: Switch(r['expr'], **kw),
+    PATTERN_SWITCH:     lambda r, **kw: Switch(r['expr'], inner=r['inner'], **kw),
     PATTERN_CASE:       lambda r, **kw: Case(r['label'], **kw),
     PATTERN_BREAK:      lambda _, **kw: Break(**kw),
     PATTERN_DEFAULT:    lambda _, **kw: Default(**kw),

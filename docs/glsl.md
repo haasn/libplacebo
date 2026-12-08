@@ -501,3 +501,6 @@ This corresponds fairly straightforwardly to a normal switch/case from C:
 ```
 
 The switch body is always evaluated as an `unsigned int`.
+
+Like `@if @(cond)`, the special syntax `@switch @(expr)` evaluates the
+expression inside the template, so it can reference local (loop) variables.
