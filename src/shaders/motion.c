@@ -2706,14 +2706,46 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     return true;
 }
 
-// Mixes the two frames, each sampled at the position offset by the global
-// motion, scaled by the frame's distance in time to the intermediate frame.
+// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t)`: the mix of
+// the frames, each sampled at the position offset by the global motion,
+// scaled by the frame's distance in time to the intermediate frame.
+static ident_t interp_global(pl_shader sh,
+                             const struct pl_frame_interp_input *input,
+                             const struct interp_frames *fr)
+{
+    const struct pl_tex_params *tpars = &input->a.tex->params;
+    ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
+                                  tpars->w, tpars->h);
+    pl_assert(gm);
+
+    ident_t fn = sh_fresh(sh, "interp_global");
+    // clang-format off
+#pragma GLSLH /* interp_global */                                               \
+    vec4 $fn(vec2 pos_a, vec2 pos_b, float t)                                   \
+    {                                                                           \
+        /* A pixel in the intermediate frame finds its corresponding pixel in */\
+        /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
+        vec2 pa = pos_a - t * $gm.xy * ${fr->pt[0]};                            \
+        vec2 pb = pos_b + (1.0 - t) * $gm.xy * ${fr->pt[1]};                    \
+        vec4 ca = ${fr->conv[0]}(textureLod(${fr->tex[0]}, pa, 0.0));           \
+        vec4 cb = ${fr->conv[1]}(textureLod(${fr->tex[1]}, pb, 0.0));           \
+        /* Leave out the frames sampled from outside, unless both are */        \
+        float wa = pa == clamp(pa, 0.0, 1.0) ? 1.0 - t : 0.0;                   \
+        float wb = pb == clamp(pb, 0.0, 1.0) ? t : 0.0;                         \
+        return wa + wb > 0.0 ? (wa * ca + wb * cb) / (wa + wb)                  \
+                             : (1.0 - t) * ca + t * cb;                         \
+    }
+    // clang-format on
+
+    return fn;
+}
+
+// Mixes the two frames along the global motion, see `interp_global`
 static bool frame_interp_global(pl_shader sh,
                                 const struct pl_frame_interp_input *input,
                                 const struct pl_color_space *out_color)
 {
-    pl_shader_obj state = *input->state;
-    if (!pl_motion_get_global_buf(state, PL_MOTION_FORWARD)) {
+    if (!pl_motion_get_global_buf(*input->state, PL_MOTION_FORWARD)) {
         PL_ERR(sh, "pl_shader_frame_interp: no global motion estimate "
                "available!");
         return false;
@@ -2728,50 +2760,12 @@ static bool frame_interp_global(pl_shader sh,
         return false;
 
     sh_describe(sh, "frame interpolation (global motion)");
-    ident_t gm = sh_motion_global(sh, state, PL_MOTION_FORWARD, tpars->w, tpars->h);
-    pl_assert(gm);
-
+    ident_t global = interp_global(sh, input, &fr);
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
-    vec4 color;                                                                 \
-    {                                                                           \
-    vec4 mix_color = vec4(0.0);                                                 \
-    vec4 mix_clamped = vec4(0.0);  /* fallback for when global motion offset is \
-                                      out of frame for both frames */           \
-    float mix_inside = 0.0;  /* sum of weights of the pixels with valid global  \
-                                motion offset */                                \
-    vec2 gm_pos;  /* pixel position offset by global motion, scaled by t */     \
-    float gm_inside;  /* 0 if gm_pos is out of bounds, 1 otherwise */
-    // clang-format on
-
-    for (int i = 0; i < NUM_DIRS; i++) {
-        // A pixel in the intermediate frame finds its corresponding pixel in
-        // frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.
-        const float offset = i == 0 ? -t : 1.0f - t;
-        ident_t weight = SH_FLOAT_DYN(i == 0 ? 1.0f - t : t);
-        ident_t pos = fr.pos[i], pt = fr.pt[i];
-
-        // clang-format off
-#pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
-        gm_pos = $pos + ${dynamic float: offset} * $gm.xy * $pt;                \
-        gm_inside = all(greaterThanEqual(gm_pos, vec2(0.0))) &&                 \
-                    all(lessThanEqual(gm_pos, vec2(1.0))) ? 1.0 : 0.0;          \
-        color = ${fr.conv[i]}(textureLod(${fr.tex[i]}, gm_pos, 0.0));           \
-        mix_clamped += $weight * color;                                         \
-        /* Discard pixels that are out of frame. */                             \
-        mix_color += gm_inside * $weight * color;                               \
-        mix_inside += gm_inside * $weight;
-        // clang-format on
-    }
-
-    // clang-format off
-#pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
-    /* Reweight contributions of pixels to only consider those that are in      \
-     * frame. */                                                                \
-    color = mix_inside > 0.0 ? mix_color / mix_inside : mix_clamped;            \
-    }
+    vec4 color = $global(${fr.pos[0]}, ${fr.pos[1]}, ${dynamic float: t});
     // clang-format on
 
     return true;
