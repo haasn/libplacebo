@@ -2660,6 +2660,52 @@ static void interp_convert(pl_shader sh,
     pl_shader_set_alpha(sh, &repr, PL_ALPHA_PREMULTIPLIED);
 }
 
+// Both frames of `input`, bound to a shader for sampling any number of times
+struct interp_frames {
+    ident_t tex[2];  // bound with linear sampling, where supported
+    ident_t pos[2];  // position of the output pixel
+    ident_t pt[2];   // size of a texel
+    ident_t conv[2]; // convert from the texture to the output color space
+};
+
+static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
+                        const struct pl_color_space *out_color,
+                        struct interp_frames *out)
+{
+    const struct pl_motion_estimate_frame *frames[2] = { &input->a, &input->b };
+    for (int i = 0; i < 2; i++) {
+        pl_shader sub = pl_dispatch_begin_ex(input->dispatch, true);
+        if (sub->prefix == sh->prefix) {
+            // `sh` may not come from `input->dispatch`, so the first unique
+            // prefix of the latter can be the one `sh` already has
+            pl_dispatch_abort(input->dispatch, &sub);
+            sub = pl_dispatch_begin_ex(input->dispatch, true);
+        }
+
+        sh_require(sub, PL_SHADER_SIG_COLOR, 0, 0);
+        interp_convert(sub, frames[i], out_color);
+
+        out->conv[i] = sh_subpass(sh, sub);
+        pl_dispatch_abort(input->dispatch, &sub);
+        if (!out->conv[i])
+            return false;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        pl_tex tex = frames[i]->tex;
+        enum pl_tex_sample_mode sample_mode = PL_TEX_SAMPLE_NEAREST;
+        if (tex->params.format->caps & PL_FMT_CAP_LINEAR)
+            sample_mode = PL_TEX_SAMPLE_LINEAR; // offsets are fractional
+
+        out->tex[i] = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP, sample_mode,
+                              "frame", NULL, &out->pos[i], &out->pt[i]);
+        if (!out->tex[i])
+            return false;
+    }
+
+    return true;
+}
+
 // Mixes the two frames, each sampled at the position offset by the global
 // motion, scaled by the frame's distance in time to the intermediate frame.
 static bool frame_interp_global(pl_shader sh,
@@ -2677,14 +2723,15 @@ static bool frame_interp_global(pl_shader sh,
     if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
         return false;
 
+    struct interp_frames fr;
+    if (!bind_frames(sh, input, out_color, &fr))
+        return false;
+
     sh_describe(sh, "frame interpolation (global motion)");
     ident_t gm = sh_motion_global(sh, state, PL_MOTION_FORWARD, tpars->w, tpars->h);
     pl_assert(gm);
 
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
-    const struct pl_motion_estimate_frame *frames[NUM_DIRS] = {
-        &input->a, &input->b
-    };
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
@@ -2700,33 +2747,18 @@ static bool frame_interp_global(pl_shader sh,
     // clang-format on
 
     for (int i = 0; i < NUM_DIRS; i++) {
-        pl_tex frame_tex = frames[i]->tex;
-        enum pl_tex_sample_mode sample_mode = PL_TEX_SAMPLE_NEAREST;
-        if (frame_tex->params.format->caps & PL_FMT_CAP_LINEAR)
-            sample_mode = PL_TEX_SAMPLE_LINEAR; // offsets are fractional
-
-        ident_t pos, pt, frame = sh_bind(sh, frame_tex, PL_TEX_ADDRESS_CLAMP,
-                                         sample_mode, "frame", NULL, &pos, &pt);
-        if (!frame)
-            return false;
-
         // A pixel in the intermediate frame finds its corresponding pixel in
         // frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.
         const float offset = i == 0 ? -t : 1.0f - t;
         ident_t weight = SH_FLOAT_DYN(i == 0 ? 1.0f - t : t);
+        ident_t pos = fr.pos[i], pt = fr.pt[i];
 
         // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
         gm_pos = $pos + ${dynamic float: offset} * $gm.xy * $pt;                \
         gm_inside = all(greaterThanEqual(gm_pos, vec2(0.0))) &&                 \
                     all(lessThanEqual(gm_pos, vec2(1.0))) ? 1.0 : 0.0;          \
-        color = textureLod($frame, gm_pos, 0.0);
-        // clang-format on
-
-        interp_convert(sh, frames[i], out_color);
-
-        // clang-format off
-#pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
+        color = ${fr.conv[i]}(textureLod(${fr.tex[i]}, gm_pos, 0.0));           \
         mix_clamped += $weight * color;                                         \
         /* Discard pixels that are out of frame. */                             \
         mix_color += gm_inside * $weight * color;                               \
