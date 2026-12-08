@@ -2756,22 +2756,27 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     return true;
 }
 
-// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t)`: the mix of
-// the frames, each sampled at the position offset by the global motion,
-// scaled by the frame's distance in time to the intermediate frame.
+// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t, vec4 blend)`:
+// the mix of the frames, each sampled at the position offset by the global
+// motion, scaled by the frame's distance in time to the intermediate frame.
+// Scene changes fade it towards `blend`, the plain blend of the frames at the
+// pixel, which is only used while `*out_conf` is below the scene threshold.
 static ident_t interp_global(pl_shader sh,
                              const struct pl_frame_interp_input *input,
-                             const struct interp_frames *fr)
+                             const struct pl_frame_interp_params *params,
+                             const struct interp_frames *fr, ident_t *out_conf)
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
+    ident_t conf;
     ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
-                                  tpars->w, tpars->h, NULL);
+                                  tpars->w, tpars->h, &conf);
     pl_assert(gm);
 
+    const float threshold = PL_CLAMP(params->scene_threshold, 0.0f, 1.0f);
     ident_t fn = sh_fresh(sh, "interp_global");
     // clang-format off
 #pragma GLSLH /* interp_global */                                               \
-    vec4 $fn(vec2 pos_a, vec2 pos_b, float t)                                   \
+    vec4 $fn(vec2 pos_a, vec2 pos_b, float t, vec4 blend)                       \
     {                                                                           \
         /* A pixel in the intermediate frame finds its corresponding pixel in */\
         /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
@@ -2782,18 +2787,25 @@ static ident_t interp_global(pl_shader sh,
         /* Leave out the frames sampled from outside, unless both are */        \
         float wa = pa == clamp(pa, 0.0, 1.0) ? 1.0 - t : 0.0;                   \
         float wb = pb == clamp(pb, 0.0, 1.0) ? t : 0.0;                         \
-        return wa + wb > 0.0 ? (wa * ca + wb * cb) / (wa + wb)                  \
-                             : (1.0 - t) * ca + t * cb;                         \
+        vec4 color = wa + wb > 0.0 ? (wa * ca + wb * cb) / (wa + wb)            \
+                                   : (1.0 - t) * ca + t * cb;                   \
+        @if (threshold > 0.0f) {                                                \
+            color = mix(blend, color,                                           \
+                        smoothstep(0.0, ${float: threshold}, $conf));           \
+        @}                                                                      \
+        return color;                                                           \
     }
     // clang-format on
 
+    *out_conf = conf;
     return fn;
 }
 
 // Mixes the two frames along the global motion, see `interp_global`
 static bool frame_interp_global(pl_shader sh,
                                 const struct pl_frame_interp_input *input,
-                                const struct pl_color_space *out_color)
+                                const struct pl_color_space *out_color,
+                                const struct pl_frame_interp_params *params)
 {
     if (!pl_motion_get_global_buf(*input->state, PL_MOTION_FORWARD)) {
         PL_ERR(sh, "pl_shader_frame_interp: no global motion estimate "
@@ -2810,12 +2822,26 @@ static bool frame_interp_global(pl_shader sh,
         return false;
 
     sh_describe(sh, "frame interpolation (global motion)");
-    ident_t global = interp_global(sh, input, &fr);
+    ident_t conf, global = interp_global(sh, input, params, &fr, &conf);
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
+    const float threshold = PL_CLAMP(params->scene_threshold, 0.0f, 1.0f);
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
-    vec4 color = $global(${fr.pos[0]}, ${fr.pos[1]}, ${dynamic float: t});
+    vec4 color;                                                                 \
+    {                                                                           \
+    float t = ${dynamic float: t};                                              \
+    vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
+    vec4 blend = vec4(0.0);                                                     \
+    @if (threshold > 0.0f) {                                                    \
+        if ($conf < ${float: threshold}) {                                      \
+            vec4 ca = ${fr.conv[0]}(textureLod(${fr.tex[0]}, pos_a, 0.0));      \
+            vec4 cb = ${fr.conv[1]}(textureLod(${fr.tex[1]}, pos_b, 0.0));      \
+            blend = (1.0 - t) * ca + t * cb;                                    \
+        }                                                                       \
+    @}                                                                          \
+    color = $global(pos_a, pos_b, t, blend);                                    \
+    }
     // clang-format on
 
     return true;
@@ -2990,7 +3016,7 @@ bool pl_shader_frame_interp(pl_shader sh,
     // `pl_shader_frame_interp` documentation
     switch (params->algo) {
     case PL_FRAME_INTERP_GLOBAL_MOTION:
-        return frame_interp_global(sh, input, &out_color);
+        return frame_interp_global(sh, input, &out_color, params);
     case PL_FRAME_INTERP_VISUALIZE:
         return frame_interp_visualize(sh, input, &out_color);
     case PL_FRAME_INTERP_QUALITY:

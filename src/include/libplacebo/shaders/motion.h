@@ -243,11 +243,18 @@ struct pl_frame_interp_params {
 
     // Motion estimation parameters to use for this frame pair.
     struct pl_motion_estimate_params motion;
+
+    // Quality cut-off for detecting scene changes. Frame pairs whose global
+    // quality drops below this threshold have motion interpolation disabled.
+    //
+    // A value of 0.0 disables this feature.
+    float scene_threshold;
 };
 
 #define PL_FRAME_INTERP_DEFAULTS                                               \
     .algo = PL_FRAME_INTERP_GLOBAL_MOTION,                                     \
-    .motion = {PL_MOTION_ESTIMATE_DEFAULTS},
+    .motion = {PL_MOTION_ESTIMATE_DEFAULTS},                                   \
+    .scene_threshold = 0.25f,
 
 #define pl_frame_interp_params(...)                                            \
     (&(struct pl_frame_interp_params) {PL_FRAME_INTERP_DEFAULTS __VA_ARGS__})

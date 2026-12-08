@@ -453,6 +453,8 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                               &mpar->inpaint_threshold, 1.0, 0.05, 0.01);
             nk_property_float(nk, "Resolution scale", 0.5, &mpar->scale,
                               1.0, 0.10, 0.01);
+            nk_property_float(nk, "Scene threshold", 0.0,
+                              &ipar->scene_threshold, 1.0, 0.05, 0.01);
             nk_tree_pop(nk);
         }
 
