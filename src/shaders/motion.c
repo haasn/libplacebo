@@ -1972,9 +1972,9 @@ static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size,
 // Create a histogram of motion from the blocks of `s->input` into `hist`.
 // NOTE: if the median motion is outside of [-`MOTION_GLOBAL_BINS/2`,
 // `MOTION_GLOBAL_BINS-1`], the global motion is clamped.
-static bool motion_global_hist_pass(pl_dispatch dispatch,
-                                    struct sh_motion_obj *obj,
-                                    const struct stage *s)
+static bool motion_global_sum_pass(pl_dispatch dispatch,
+                                   struct sh_motion_obj *obj,
+                                   const struct stage *s)
 {
     pl_buf hist = obj->scratch.hist;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
@@ -1992,11 +1992,11 @@ static bool motion_global_hist_pass(pl_dispatch dispatch,
              &global_hist_var, 1);
 
     // clang-format off
-#pragma GLSLH /* motion_global_hist_pass */                                     \
+#pragma GLSLH /* motion_global_sum_pass */                                      \
     const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
     shared uint s_hist[2][bins];
 
-#pragma GLSL /* motion_global_hist_pass */                                      \
+#pragma GLSL /* motion_global_sum_pass */                                       \
     /* One thread per bin. */                                                   \
     int tid = int(gl_LocalInvocationIndex);                                     \
     s_hist[0][tid] = s_hist[1][tid] = 0u; /* zero shared memory */              \
@@ -2032,9 +2032,9 @@ static bool motion_global_hist_pass(pl_dispatch dispatch,
 // the shader that builds the histogram uses many blocks.
 // TODO: estimate a confidence. It is always 1 for now. One approach would be
 // using the proportion of bins in the histogram that are close to the median.
-static bool motion_global_median_pass(pl_dispatch dispatch,
-                                      struct sh_motion_obj *obj,
-                                      const struct stage *s)
+static bool motion_global_solve_pass(pl_dispatch dispatch,
+                                     struct sh_motion_obj *obj,
+                                     const struct stage *s)
 {
     const enum dir d = s->dir;
     pl_tex flow = s->input;
@@ -2053,11 +2053,11 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
              global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
     // clang-format off
-#pragma GLSLH /* motion_global_median_pass */                                   \
+#pragma GLSLH /* motion_global_solve_pass */                                    \
     const int bins = ${const int: MOTION_GLOBAL_BINS};                          \
     shared uint s_hist[2][bins];
 
-#pragma GLSL /* motion_global_median_pass */                                    \
+#pragma GLSL /* motion_global_solve_pass */                                     \
     /* One thread per bin for loading and clearing the histogram. */            \
     int tid = int(gl_LocalInvocationIndex);                                     \
     for (int c = 0; c < 2; c++) {                                               \
@@ -2515,8 +2515,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
             // From the blocks, even if the field is refined
             pl_tex flow = coarse[d];
-            ADD_STAGE(obj, &flow, motion_global_hist_pass,   d);
-            ADD_STAGE(obj, &flow, motion_global_median_pass, d);
+            ADD_STAGE(obj, &flow, motion_global_sum_pass,   d);
+            ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
         }
     }
 
