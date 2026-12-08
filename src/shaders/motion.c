@@ -630,13 +630,11 @@ struct global_buf_data {
     float global_confidence;
 };
 
-// Names differ per direction, so that both can be bound to one shader
 #define GLOBAL_BUF_NUM_VARS 2
-static const struct pl_buffer_var
-    global_buf_vars[PL_MOTION_BACKWARD + 1][GLOBAL_BUF_NUM_VARS] = {
-#define VAR(field, suffix, dim) {                                               \
+static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
+#define VAR(field, dim) {                                                       \
     .var = {                                                                    \
-        .name  = #field "_" #suffix,                                            \
+        .name  = #field,                                                        \
         .type  = PL_VAR_FLOAT,                                                  \
         .dim_v = dim,                                                           \
         .dim_m = 1,                                                             \
@@ -648,15 +646,8 @@ static const struct pl_buffer_var
         .stride = sizeof(((struct global_buf_data *) NULL)->field),             \
     },                                                                          \
 }
-    // NOTE: index 0 is empty.
-    [PL_MOTION_FORWARD] = {
-        VAR(global_mv, fwd, 2),
-        VAR(global_confidence, fwd, 1),
-    },
-    [PL_MOTION_BACKWARD] = {
-        VAR(global_mv, bwd, 2),
-        VAR(global_confidence, bwd, 1),
-    },
+    VAR(global_mv, 2),
+    VAR(global_confidence, 1),
 #undef VAR
 };
 
@@ -671,17 +662,14 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
     pl_assert(global->params.size >= sizeof(struct global_buf_data));
 
     bind_buf(sh, "global_motion_desc", global, PL_DESC_ACCESS_READONLY,
-             global_buf_vars[dir], GLOBAL_BUF_NUM_VARS);
+             global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
     ident_t sx = sh_var_float(sh, "scale_x", scale_x, true);
     ident_t sy = sh_var_float(sh, "scale_y", scale_y, true);
     ident_t gm = sh_fresh(sh, "global_motion");
     // clang-format off
 #pragma GLSLP /* sh_motion_global */                                            \
-    @if (dir == PL_MOTION_FORWARD)                                              \
-    #define $gm vec3(vec2($sx, $sy) * global_mv_fwd, global_confidence_fwd)     \
-    @else                                                                       \
-    #define $gm vec3(vec2($sx, $sy) * global_mv_bwd, global_confidence_bwd)     \
+    #define $gm vec3(vec2($sx, $sy) * global_mv, global_confidence)             \
 
     // clang-format on
     return gm;
@@ -2062,7 +2050,7 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
     bind_buf(sh, "global_hist_buf", hist, PL_DESC_ACCESS_READWRITE,
              &global_hist_var, 1);
     bind_buf(sh, "global_motion_out", out, PL_DESC_ACCESS_WRITEONLY,
-             global_buf_vars[1 << d], GLOBAL_BUF_NUM_VARS);
+             global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
     // clang-format off
 #pragma GLSLH /* motion_global_median_pass */                                   \
@@ -2090,15 +2078,9 @@ static bool motion_global_median_pass(pl_dispatch dispatch,
         }                                                                       \
         /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
         float mv = float(i - bins / 2);                                         \
-        @if (d == FWD) {                                                        \
-            global_mv_fwd[tid] = mv;                                            \
-            if (tid == 0)                                                       \
-                global_confidence_fwd = 1.0;                                    \
-        @} else {                                                               \
-            global_mv_bwd[tid] = mv;                                            \
-            if (tid == 0)                                                       \
-                global_confidence_bwd = 1.0;                                    \
-        @}                                                                      \
+        global_mv[tid] = mv;                                                    \
+        if (tid == 0)                                                           \
+            global_confidence = 1.0;                                            \
     }
     // clang-format on
 
