@@ -81,6 +81,9 @@ struct stage {
 
     // Only for the inpainting, see `motion_inpaint`
     pl_tex_pyramid pyramid; // most visible vectors of the blocks of each level
+
+    // Only for `motion_global_sum_pass`
+    bool is_refit; // fits only the blocks that agree with the last fit
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -312,6 +315,10 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 
 // Side length of the work groups of `motion_global_sum_pass`
 #define MOTION_GLOBAL_WORKGROUP_DIM 16
+
+// Distance, in flow pixels, from the first fit of the global motion beyond
+// which the refit leaves out a block, as moving independently of the camera.
+#define MOTION_GLOBAL_INLIER_DIST 4.0f
 
 // The different seed candidates that the motion search will consider, in the
 // order that breaks ties.
@@ -1998,9 +2005,15 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
         return false;
 
     const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
+    const enum dir d = s->dir;
+    const bool is_refit = s->is_refit;
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
+    if (is_refit) {
+        bind_buf(sh, "global_motion_in", obj->dir[d].global_flow,
+                 PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
+    }
 
     // clang-format off
 #pragma GLSLH /* motion_global_sum_pass */                                      \
@@ -2023,7 +2036,14 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     float norm = ${float: norm};                                                \
     vec2 lo = vec2(flow_pos * bs);                                              \
     vec2 hi = min(lo + vec2(bs), size);                                         \
-    vec2 p = (0.5 * (lo + hi) - 0.5 * size) * norm;                             \
+    vec2 center = 0.5 * (lo + hi) - 0.5 * size;                                 \
+    @if (is_refit) {                                                            \
+        vec2 pos = center / (0.5 * size);                                       \
+        vec2 fit = global_mat * pos + global_off;                               \
+        if (distance(flow.xy, fit) > ${const float: MOTION_GLOBAL_INLIER_DIST}) \
+            w = 0.0;                                                            \
+    @}                                                                          \
+    vec2 p = center * norm;                                                     \
     vec2 mv = flow.xy * norm;                                                   \
                                                                                 \
     /* Every thread adds to every sum, for the subgroup operations */           \
@@ -2546,6 +2566,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             // From the blocks, even if the field is refined
             pl_tex flow = coarse[d];
             ADD_STAGE(obj, &flow, motion_global_sum_pass,   d);
+            ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
+            ADD_STAGE(obj, &flow, motion_global_sum_pass,   d, .is_refit = true);
             ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
         }
     }
