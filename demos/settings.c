@@ -228,7 +228,9 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
 
             bool fullscreen = window_is_fullscreen(p->win);
             p->toggle_fullscreen = nk_checkbox_label(nk, "Fullscreen", &fullscreen);
+            nk_spacing(nk, 1);
             nk_property_float(nk, "Corner rounding", 0.0, &par->corner_rounding, 1.0, 0.1, 0.01);
+            nk_property_float(nk, "Edge feather", 0, &par->edge_feather, 100.0, 1, 0.1);
 
             struct nk_colorf bg = {
                 par->background_color[0],

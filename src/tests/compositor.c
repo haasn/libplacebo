@@ -2184,6 +2184,7 @@ static const struct direct_case direct_cases[] = {
     { "debanding", pl_render_params(.deband_params = &pl_deband_default_params) },
     { "cone distortion", pl_render_params(.cone_params = &pl_vision_protanomaly) },
     { "corner rounding", pl_render_params(.corner_rounding = 0.5f), .blended = true },
+    { "edge feather", pl_render_params(.edge_feather = 8.0f), .blended = true },
     { "distortion", pl_render_params(.distort_params = &tilt), .blended = true },
     { "upscaler", pl_render_params(.upscaler = &pl_filter_ewa_lanczossharp,
                                    .sigmoid_params = NULL) },
@@ -2198,6 +2199,7 @@ static const struct direct_case direct_cases[] = {
         .cone_params      = &pl_vision_protanomaly,
         .distort_params   = &tilt,
         .corner_rounding  = 0.5f,
+        .edge_feather     = 8.0f,
       ) },
 };
 

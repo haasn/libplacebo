@@ -139,6 +139,7 @@ static void get_canvas_params(struct pl_render_params *par, pl_compositor comp)
     par->num_hooks          = 0;
     par->lut                = NULL;
     par->corner_rounding    = 0.0f;
+    par->edge_feather       = 0.0f;
     par->transparency       = 0.0f;
 }
 
@@ -755,7 +756,7 @@ static bool is_opaque(pl_input input, const struct pl_frame *image)
     const struct pl_distort_params *distort = par->distort_params;
 
     return image->repr.alpha == PL_ALPHA_NONE && !par->corner_rounding &&
-           par->transparency <= 0.0f &&
+           !par->edge_feather && par->transparency <= 0.0f &&
            (!distort || !memcmp(distort, &pl_distort_default_params, sizeof(*distort)));
 }
 
