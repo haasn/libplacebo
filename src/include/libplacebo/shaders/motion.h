@@ -188,6 +188,8 @@ PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
 // The global motion vector at a position `p` of the frame, in normalized
 // coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`.
 //
+// `global_confidence` is the mean quality of the (non-occluded) vectors.
+//
 // See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
 PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
                                        enum pl_motion_direction dir);

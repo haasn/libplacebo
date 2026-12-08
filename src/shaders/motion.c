@@ -82,8 +82,8 @@ struct stage {
     // Only for the inpainting, see `motion_inpaint`
     pl_tex_pyramid pyramid; // most visible vectors of the blocks of each level
 
-    // Only for `motion_global_sum_pass`
-    bool is_refit; // fits only the blocks that agree with the last fit
+    // Only for the global motion fit, see `motion_global_sum_pass`
+    bool is_refit; // fits only the blocks that agree with the first fit
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -305,9 +305,8 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // win, and the less of it is mixed in.
 #define MOTION_INPAINT_FALLOFF 16.0f
 
-// Number of sums of the least squares fit of the global motion, see
-// `global_sums_var`
-#define MOTION_GLOBAL_SUMS 12
+// Number of sums of the global motion fit, see `global_sums_var`
+#define MOTION_GLOBAL_SUMS 14
 
 // Fixed point scale of the sums of the global motion fit. Integer atomics keep
 // the sums independent of the order of the blocks.
@@ -661,7 +660,8 @@ static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
 };
 
 ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
-                         enum pl_motion_direction dir, int w, int h)
+                         enum pl_motion_direction dir, int w, int h,
+                         ident_t *out_conf)
 {
     float scale_x, scale_y;
     pl_buf global = pl_motion_get_global_buf(state, dir);
@@ -685,6 +685,10 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
     }
 
     // clang-format on
+    if (out_conf) {
+        *out_conf = sh_fresh(sh, "global_conf");
+        GLSLH("#define "$" global_conf\n", *out_conf);
+    }
     return gm;
 }
 
@@ -1942,7 +1946,9 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
 
 // The sums of the least squares fit of the global motion model, in this order:
 // the upper triangle of the normal matrix of the basis (1, x, y), then its
-// products with either component of the motion vectors.
+// products with either component of the motion vectors. The first fit also
+// sums the quality of the blocks whose motion stays in the frame, and their
+// number.
 static const struct pl_buffer_var global_sums_var = {
     .var = {
         .name  = "global_sums",
@@ -2007,6 +2013,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
     const enum dir d = s->dir;
     const bool is_refit = s->is_refit;
+    const int num_sums = MOTION_GLOBAL_SUMS - is_refit * 2; // no confidence
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
@@ -2017,7 +2024,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
 
     // clang-format off
 #pragma GLSLH /* motion_global_sum_pass */                                      \
-    const int num_sums = ${const int: MOTION_GLOBAL_SUMS};                      \
+    const int num_sums = ${const int: num_sums};                                \
     shared int s_sums[num_sums];
 
 #pragma GLSL /* motion_global_sum_pass */                                       \
@@ -2030,7 +2037,8 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     ivec2 flow_pos  = ivec2(gl_GlobalInvocationID.xy);                          \
     vec2 size       = vec2(${int: obj->frame_w}, ${int: obj->frame_h});         \
     vec4 flow = texelFetch($flow_in, min(flow_pos, grid_size - ivec2(1)), 0);   \
-    float w = all(lessThan(flow_pos, grid_size)) ? flow.z : 0.0;                \
+    bool valid = all(lessThan(flow_pos, grid_size));                            \
+    float w = valid ? flow.z : 0.0;                                             \
     const int bs = ${const int: obj->params.block_size_coarse};                 \
     const float scale = ${const float: scale};                                  \
     float norm = ${float: norm};                                                \
@@ -2046,12 +2054,17 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     vec2 p = center * norm;                                                     \
     vec2 mv = flow.xy * norm;                                                   \
                                                                                 \
+    vec2 to = 0.5 * (lo + hi) + flow.xy;                                        \
+    bool inside = valid && all(greaterThanEqual(to, vec2(0.0))) &&              \
+                  all(lessThan(to, size));                                      \
+                                                                                \
     /* Every thread adds to every sum, for the subgroup operations */           \
     float sums[] = float[](                                                     \
         w,             w * p.x,        w * p.y,                                 \
         w * p.x * p.x, w * p.x * p.y,  w * p.y * p.y,                           \
         w * mv.x,      w * p.x * mv.x, w * p.y * mv.x,                          \
-        w * mv.y,      w * p.x * mv.y, w * p.y * mv.y);                         \
+        w * mv.y,      w * p.x * mv.y, w * p.y * mv.y,                          \
+        inside ? flow.z : 0.0, inside ? 1.0 : 0.0);                             \
     for (int i = 0; i < num_sums; i++) {                                        \
         @if (has_subgroups) {                                                   \
             /* One thread per sum adds the total of the subgroup */             \
@@ -2076,13 +2089,15 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
 }
 
 // Solves the sums for the affine model of the global motion, and clears them
-// for the next fit. Without any blocks to fit, the model is zero motion.
-// TODO: estimate a confidence. It is always 1 for now.
+// for the next fit. Without any blocks to fit, the model is zero motion. The
+// confidence is the mean quality of the blocks that stay in the frame, which
+// is low where the frames have little in common, as at scene changes.
 static bool motion_global_solve_pass(pl_dispatch dispatch,
                                      struct sh_motion_obj *obj,
                                      const struct stage *s)
 {
     const enum dir d = s->dir;
+    const bool is_refit = s->is_refit;
     const int w = obj->frame_w, h = obj->frame_h;
     const float norm = 2.0f / PL_MAX(w, h);
 
@@ -2132,7 +2147,8 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
     global_mat = mat2(cx.y * half_size.x, cy.y * half_size.x,                   \
                       cx.z * half_size.y, cy.z * half_size.y);                  \
     global_off = vec2(cx.x, cy.x) / ${const float: norm};                       \
-    global_conf = 1.0;
+    @if (!is_refit)                                                             \
+        global_conf = s[13] > 0.0 ? s[12] / s[13] : 0.0;
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
@@ -2568,7 +2584,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             ADD_STAGE(obj, &flow, motion_global_sum_pass,   d);
             ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
             ADD_STAGE(obj, &flow, motion_global_sum_pass,   d, .is_refit = true);
-            ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
+            ADD_STAGE(obj, &flow, motion_global_solve_pass, d, .is_refit = true);
         }
     }
 
@@ -2749,7 +2765,7 @@ static ident_t interp_global(pl_shader sh,
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
     ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
-                                  tpars->w, tpars->h);
+                                  tpars->w, tpars->h, NULL);
     pl_assert(gm);
 
     ident_t fn = sh_fresh(sh, "interp_global");
