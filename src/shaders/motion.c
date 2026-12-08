@@ -626,28 +626,30 @@ pl_buf pl_motion_get_global_buf(pl_shader_obj state,
 }
 
 struct global_buf_data {
-    float global_mv[2];
-    float global_confidence;
+    float global_mat[2][2];
+    float global_off[2];
+    float global_conf;
 };
 
-#define GLOBAL_BUF_NUM_VARS 2
+#define GLOBAL_BUF_NUM_VARS 3
 static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
-#define VAR(field, dim) {                                                       \
+#define VAR(field, dim, cols) {                                                 \
     .var = {                                                                    \
         .name  = #field,                                                        \
         .type  = PL_VAR_FLOAT,                                                  \
         .dim_v = dim,                                                           \
-        .dim_m = 1,                                                             \
+        .dim_m = cols,                                                          \
         .dim_a = 1,                                                             \
     },                                                                          \
     .layout = {                                                                 \
         .offset = offsetof(struct global_buf_data, field),                      \
         .size   = sizeof(((struct global_buf_data *) NULL)->field),             \
-        .stride = sizeof(((struct global_buf_data *) NULL)->field),             \
+        .stride = dim * sizeof(float),                                          \
     },                                                                          \
 }
-    VAR(global_mv, 2),
-    VAR(global_confidence, 1),
+    VAR(global_mat,  2, 2),
+    VAR(global_off,  2, 1),
+    VAR(global_conf, 1, 1),
 #undef VAR
 };
 
@@ -668,8 +670,12 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
     ident_t sy = sh_var_float(sh, "scale_y", scale_y, true);
     ident_t gm = sh_fresh(sh, "global_motion");
     // clang-format off
-#pragma GLSLP /* sh_motion_global */                                            \
-    #define $gm vec3(vec2($sx, $sy) * global_mv, global_confidence)             \
+#pragma GLSLH /* sh_motion_global */                                            \
+    vec2 $gm(vec2 pos)                                                          \
+    {                                                                           \
+        vec2 p = 2.0 * pos - vec2(1.0);                                         \
+        return vec2($sx, $sy) * (global_mat * p + global_off);                  \
+    }
 
     // clang-format on
     return gm;
@@ -687,11 +693,11 @@ bool pl_motion_get_global(pl_shader_obj state, enum pl_motion_direction dir,
         return false;
 
     if (out_x)
-        *out_x = data.global_mv[0];
+        *out_x = data.global_off[0];
     if (out_y)
-        *out_y = data.global_mv[1];
+        *out_y = data.global_off[1];
     if (out_confidence)
-        *out_confidence = data.global_confidence;
+        *out_confidence = data.global_conf;
     return true;
 }
 
@@ -2078,9 +2084,11 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
         }                                                                       \
         /* Shift bin index in [0, 256) to mv in [-128, 128). */                 \
         float mv = float(i - bins / 2);                                         \
-        global_mv[tid] = mv;                                                    \
-        if (tid == 0)                                                           \
-            global_confidence = 1.0;                                            \
+        global_off[tid] = mv;                                                   \
+        if (tid == 0) {                                                         \
+            global_mat  = mat2(0.0);                                            \
+            global_conf = 1.0;                                                  \
+        }                                                                       \
     }
     // clang-format on
 
@@ -2707,8 +2715,8 @@ static ident_t interp_global(pl_shader sh,
     {                                                                           \
         /* A pixel in the intermediate frame finds its corresponding pixel in */\
         /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
-        vec2 pa = pos_a - t * $gm.xy * ${fr->pt[0]};                            \
-        vec2 pb = pos_b + (1.0 - t) * $gm.xy * ${fr->pt[1]};                    \
+        vec2 pa = pos_a - t * $gm(pos_a) * ${fr->pt[0]};                        \
+        vec2 pb = pos_b + (1.0 - t) * $gm(pos_b) * ${fr->pt[1]};                \
         vec4 ca = ${fr->conv[0]}(textureLod(${fr->tex[0]}, pa, 0.0));           \
         vec4 cb = ${fr->conv[1]}(textureLod(${fr->tex[1]}, pb, 0.0));           \
         /* Leave out the frames sampled from outside, unless both are */        \

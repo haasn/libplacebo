@@ -21,7 +21,8 @@
 
 #include <libplacebo/shaders/motion.h>
 
-// Defines a macro `vec3(mv.x, mv.y, confidence)`, scaled to `w x h`.
+// Defines a function `vec2 global(vec2 pos)`, returning the global motion at
+// the texture coordinates `pos`, scaled to `w x h`.
 ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
                          enum pl_motion_direction dir, int w, int h);
 

@@ -174,15 +174,19 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
 
-// Returns the buffer holding the global motion vector, or NULL. The returned
+// Returns the buffer holding the global motion model, or NULL. The returned
 // buffer is owned by the state object.
 //
 // The corresponding (PL_DESC_BUF_STORAGE) layout is:
 //
 //     layout(std430) buffer {
-//         vec2  global_mv;         // offset 0
-//         float global_confidence; // offset 8
+//         mat2  global_matrix;     // offset 0
+//         vec2  global_offset;     // offset 16
+//         float global_confidence; // offset 24
 //     };
+//
+// The global motion vector at a position `p` of the frame, in normalized
+// coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`.
 //
 // See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
 PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
@@ -197,7 +201,8 @@ PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
                             float *scale_x, float *scale_y);
 
 // Helper to read and access the last global motion buffer from the GPU.
-// Returns false if no global motion is available.
+// Returns the global motion at the center of the frame (`global_offset`),
+// or false if no global motion is available.
 //
 // Note: This will block until the result is available, and should therefore
 // be avoided except as a debugging aid.

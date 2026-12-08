@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '409': 'generalize pl_motion_get_global_buf to an affine model',
       '408': 'add pl_motion_estimate_frame.src_scale',
       '407': 'add pl_motion_estimate_params.scale',
       '406': 'add pl_motion_scale',
