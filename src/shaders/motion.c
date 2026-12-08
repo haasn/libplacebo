@@ -2716,6 +2716,7 @@ struct interp_frames {
     ident_t pos[2];  // position of the output pixel
     ident_t pt[2];   // size of a texel
     ident_t conv[2]; // convert from the texture to the output color space
+    ident_t mix;     // vec4 mix(vec2 pa, vec2 pb, float t, float wa, float wb)
 };
 
 static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
@@ -2753,6 +2754,25 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
             return false;
     }
 
+    ident_t conva = out->conv[0], convb = out->conv[1];
+    ident_t texa  = out->tex[0],  texb  = out->tex[1];
+    ident_t mix   = out->mix = sh_fresh(sh, "interp_mix");
+
+    // clang-format off
+#pragma GLSLH /* bind_frames */                                                 \
+    /* The mix of the frames sampled at `pa` and `pb`, weighted by `wa` and     \
+     * `wb`, leaving out the samples from outside the frame unless both are */  \
+    vec4 $mix(vec2 pa, vec2 pb, float t, float wa, float wb)                    \
+    {                                                                           \
+        vec4 ca = $conva(textureLod($texa, pa, 0.0));                           \
+        vec4 cb = $convb(textureLod($texb, pb, 0.0));                           \
+        wa = pa == clamp(pa, 0.0, 1.0) ? (1.0 - t) * wa : 0.0;                  \
+        wb = pb == clamp(pb, 0.0, 1.0) ? t * wb : 0.0;                          \
+        return wa + wb > 0.0 ? (wa * ca + wb * cb) / (wa + wb)                  \
+                             : mix(ca, cb, t);                                  \
+    }
+    // clang-format on
+
     return true;
 }
 
@@ -2782,13 +2802,7 @@ static ident_t interp_global(pl_shader sh,
         /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
         vec2 pa = pos_a - t * $gm(pos_a) * ${fr->pt[0]};                        \
         vec2 pb = pos_b + (1.0 - t) * $gm(pos_b) * ${fr->pt[1]};                \
-        vec4 ca = ${fr->conv[0]}(textureLod(${fr->tex[0]}, pa, 0.0));           \
-        vec4 cb = ${fr->conv[1]}(textureLod(${fr->tex[1]}, pb, 0.0));           \
-        /* Leave out the frames sampled from outside, unless both are */        \
-        float wa = pa == clamp(pa, 0.0, 1.0) ? 1.0 - t : 0.0;                   \
-        float wb = pb == clamp(pb, 0.0, 1.0) ? t : 0.0;                         \
-        vec4 color = wa + wb > 0.0 ? (wa * ca + wb * cb) / (wa + wb)            \
-                                   : (1.0 - t) * ca + t * cb;                   \
+        vec4 color = ${fr->mix}(pa, pb, t, 1.0, 1.0);                           \
         @if (threshold > 0.0f) {                                                \
             color = mix(blend, color,                                           \
                         smoothstep(0.0, ${float: threshold}, $conf));           \
@@ -2834,11 +2848,8 @@ static bool frame_interp_global(pl_shader sh,
     vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
     vec4 blend = vec4(0.0);                                                     \
     @if (threshold > 0.0f) {                                                    \
-        if ($conf < ${float: threshold}) {                                      \
-            vec4 ca = ${fr.conv[0]}(textureLod(${fr.tex[0]}, pos_a, 0.0));      \
-            vec4 cb = ${fr.conv[1]}(textureLod(${fr.tex[1]}, pos_b, 0.0));      \
-            blend = (1.0 - t) * ca + t * cb;                                    \
-        }                                                                       \
+        if ($conf < ${float: threshold})                                        \
+            blend = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                       \
     @}                                                                          \
     color = $global(pos_a, pos_b, t, blend);                                    \
     }
