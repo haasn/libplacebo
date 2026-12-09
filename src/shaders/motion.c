@@ -665,8 +665,10 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
 {
     float scale_x, scale_y;
     pl_buf global = pl_motion_get_global_buf(state, dir);
-    if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y))
+    if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y)) {
+        PL_ERR(sh, "sh_motion_global: no global motion estimate available!");
         return NULL_IDENT;
+    }
 
     pl_assert(global->params.size >= sizeof(struct global_buf_data));
 
@@ -2787,7 +2789,8 @@ static ident_t interp_global(pl_shader sh,
     const struct pl_tex_params *tpars = &input->a.tex->params;
     ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
                                   tpars->w, tpars->h, out_conf);
-    pl_assert(gm);
+    if (!gm)
+        return NULL_IDENT;
 
     ident_t fn = sh_fresh(sh, "interp_global");
     // clang-format off
@@ -2836,12 +2839,6 @@ static bool frame_interp_global(pl_shader sh,
                                 const struct pl_color_space *out_color,
                                 const struct pl_frame_interp_params *params)
 {
-    if (!pl_motion_get_global_buf(*input->state, PL_MOTION_FORWARD)) {
-        PL_ERR(sh, "pl_shader_frame_interp: no global motion estimate "
-               "available!");
-        return false;
-    }
-
     const struct pl_tex_params *tpars = &input->a.tex->params;
     if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
         return false;
@@ -2853,6 +2850,9 @@ static bool frame_interp_global(pl_shader sh,
     sh_describe(sh, "frame interpolation (global motion)");
     ident_t conf, global = interp_global(sh, input, &fr, &conf);
     ident_t mix = interp_mix(sh, params->strength);
+    if (!global)
+        return false;
+
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
 
     // clang-format off
