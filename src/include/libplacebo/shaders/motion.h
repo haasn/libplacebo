@@ -260,12 +260,22 @@ struct pl_frame_interp_params {
     // slightly higher (e.g. to 0.25) to gain interpolation PSNR at the cost of
     // increased artifacts.
     float strength;
+
+    // --- PL_FRAME_INTERP_GATHER only
+
+    // Augment the local flow fields by iteratively following the local
+    // motion vectors. Helps pick up intermediate locations of fast-moving
+    // small objects, at the cost of increasing execution time.
+    //
+    // A value of 0 disables this. Odd numbers are recommended.
+    int trace_steps;
 };
 
 #define PL_FRAME_INTERP_DEFAULTS                                               \
     .algo       = PL_FRAME_INTERP_GATHER,                                      \
     .motion     = {PL_MOTION_ESTIMATE_DEFAULTS},                               \
-    .strength   = 0.0f,
+    .strength   = 0.0f,                                                        \
+    .trace_steps = 3,
 
 #define pl_frame_interp_params(...)                                            \
     (&(struct pl_frame_interp_params) {PL_FRAME_INTERP_DEFAULTS __VA_ARGS__})

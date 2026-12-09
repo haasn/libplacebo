@@ -3024,7 +3024,8 @@ static bool frame_interp_gather(pl_shader sh,
 
     sh_describe(sh, "frame interpolation (gather)");
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
-    const int num_mv = 2;
+    const int trace_steps = PL_MAX(params->trace_steps, 0);
+    const int num_mv = trace_steps > 0 ? 4 : 2;
 
     // clang-format off
 #pragma GLSLH /* frame_interp_gather */                                         \
@@ -3061,6 +3062,7 @@ static bool frame_interp_gather(pl_shader sh,
     {                                                                           \
     float t = ${dynamic float: t};                                              \
     vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
+    vec2 pt_a  = ${fr.pt[0]},  pt_b  = ${fr.pt[1]};                             \
                                                                                 \
     const int num_mv = ${const int: num_mv};                                    \
     vec2 v, mv[num_mv];                                                         \
@@ -3073,6 +3075,17 @@ static bool frame_interp_gather(pl_shader sh,
         @case 1:                                                                \
             v = -$bwd(pos_a).xy;                                                \
             @break;                                                             \
+        @case 2:                                                                \
+        @case 3:                                                                \
+            /* Trace forward/backward along the flow */                         \
+            v = mv[@k - 2];                                                     \
+            @for (step < trace_steps) {                                         \
+                @if @(k == 2) {                                                 \
+                    v = $fwd(pos_a - t * v * pt_a).xy;                          \
+                @} else {                                                       \
+                    v = -$bwd(pos_b + (1.0 - t) * v * pt_b).xy;                 \
+                @}                                                              \
+            @}                                                                  \
         @}                                                                      \
         mv[@k]   = v;                                                           \
         mv_w[@k] = 1.0;                                                         \

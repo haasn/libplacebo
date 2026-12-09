@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '414': 'add pl_frame_interp_params.trace_steps',
       '413': 'add PL_FRAME_INTERP_GATHER',
       '412': 'replace pl_frame_interp_params.scene_threshold by strength',
       '411': 'add pl_render_params.edge_feather',

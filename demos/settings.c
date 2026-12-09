@@ -458,6 +458,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                               1.0, 0.10, 0.01);
             nk_property_float(nk, "Strength", -1.0, &ipar->strength, 1.0,
                               0.05, 0.01);
+            nk_property_int(nk, "Trace steps", 0, &ipar->trace_steps, 16, 1, 1);
             nk_tree_pop(nk);
         }
 

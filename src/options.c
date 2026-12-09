@@ -1273,6 +1273,8 @@ const struct pl_opt_t pl_option_list[] = {
              {"occlusion",      PL_FRAME_INTERP_OCCLUSION})),
     OPT_FLOAT("frame_interp_strength", "Frame interpolation strength",
               frame_interp_params.strength, .min = -1.0, .max = 1.0),
+    OPT_INT("frame_interp_trace_steps", "Gather interpolation trace steps",
+            frame_interp_params.trace_steps, .min = 0, .max = 16),
     OPT_INT("motion_block_size_coarse", "Motion estimation block size",
             frame_interp_params.motion.block_size_coarse, .min = 2, .max = 64),
     OPT_INT("motion_block_size_fine", "Motion estimation block size (refined)",
