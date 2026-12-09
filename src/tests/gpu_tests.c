@@ -3083,6 +3083,14 @@ static void pl_motion_tests(pl_gpu gpu)
         )));
 
         switch (algo) {
+        case PL_FRAME_INTERP_GATHER:
+            // The vectors near the edges come from content that leaves the
+            // frame, so they are not exact
+            for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
+                for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
+                    REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-3);
+            }
+            break;
         case PL_FRAME_INTERP_GLOBAL_MOTION:
             // Near the edges, one of the two source samples falls offscreen
             for (int y = abs(DY) / 2; y < H - abs(DY) / 2; y++) {

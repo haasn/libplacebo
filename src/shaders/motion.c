@@ -305,6 +305,15 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // win, and the less of it is mixed in.
 #define MOTION_INPAINT_FALLOFF 16.0f
 
+// Difference, in pixels, between a gathered vector and the flow field at either
+// end of its trajectory at which the sample along it is trusted 1/e as much,
+// plus this fraction of the length of the vector.
+#define MOTION_GATHER_TOLERANCE     2.0f
+#define MOTION_GATHER_TOLERANCE_REL 0.25f
+
+// Skip candidate vectors that are within this distance of the main vector
+#define MOTION_GATHER_DUPLICATE_PX 0.125f
+
 // Number of sums of the global motion fit, see `global_sums_var`
 #define MOTION_GLOBAL_SUMS 14
 
@@ -2986,6 +2995,143 @@ static bool frame_interp_map(pl_shader sh,
     return true;
 }
 
+// Gathers every pixel from both frames along a handful of vectors
+static bool frame_interp_gather(pl_shader sh,
+                                const struct pl_frame_interp_input *input,
+                                const struct pl_color_space *out_color,
+                                const struct pl_frame_interp_params *params)
+{
+    const struct pl_tex_params *tpars = &input->a.tex->params;
+    if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
+        return false;
+
+    struct interp_frames fr;
+    if (!bind_frames(sh, input, out_color, &fr))
+        return false;
+
+    const pl_shader_obj state = *input->state;
+    ident_t fwd = sh_motion_flow(sh, state, PL_MOTION_FORWARD,  tpars->w, tpars->h);
+    ident_t bwd = sh_motion_flow(sh, state, PL_MOTION_BACKWARD, tpars->w, tpars->h);
+    if (!fwd || !bwd) {
+        PL_ERR(sh, "pl_shader_frame_interp: no flow fields available!");
+        return false;
+    }
+
+    ident_t gconf;
+    ident_t mix = interp_mix(sh, params->strength);
+    if (!sh_motion_global(sh, state, PL_MOTION_FORWARD, tpars->w, tpars->h, &gconf))
+        return false;
+
+    sh_describe(sh, "frame interpolation (gather)");
+    const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
+    const int num_mv = 2;
+
+    // clang-format off
+#pragma GLSLH /* frame_interp_gather */                                         \
+    vec4 gather_sample(vec2 pos_a, vec2 pos_b, vec2 mv, float t,                \
+                       out float quality, out float visibility,                 \
+                       out float consistency)                                   \
+    {                                                                           \
+        vec2 pa = pos_a - t * mv * ${fr.pt[0]};                                 \
+        vec2 pb = pos_b + (1.0 - t) * mv * ${fr.pt[1]};                         \
+        bool in_a = pa == clamp(pa, 0.0, 1.0);                                  \
+        bool in_b = pb == clamp(pb, 0.0, 1.0);                                  \
+        float tol = ${const float: MOTION_GATHER_TOLERANCE}                     \
+                  + ${const float: MOTION_GATHER_TOLERANCE_REL} * length(mv);   \
+        vec4 fa = $fwd(pa);                                                     \
+        vec4 fb = $bwd(pb);                                                     \
+        float sa = in_a ? exp(-length(fa.xy - mv) / tol) : 0.0;                 \
+        float sb = in_b ? exp(-length(fb.xy + mv) / tol) : 0.0;                 \
+        consistency = max(sa, sb);                                              \
+        quality     = min(in_a ? fa.z : 1.0, in_b ? fb.z : 1.0);                \
+        visibility  = min(in_a ? fa.w : 1.0, in_b ? fb.w : 1.0);                \
+        if (!in_a && !in_b)                                                     \
+            quality = visibility = 0.0;                                         \
+        return ${fr.mix}(pa, pb, t, sa + 1e-3, sb + 1e-3);                      \
+    }                                                                           \
+                                                                                \
+    bool gather_similar(vec2 a, vec2 b)                                         \
+    {                                                                           \
+        vec2 tol = vec2(${const float: MOTION_GATHER_DUPLICATE_PX});            \
+        return all(lessThanEqual(abs(a - b), tol));                             \
+    }
+
+#pragma GLSL /* frame_interp_gather */                                          \
+    vec4 color;                                                                 \
+    {                                                                           \
+    float t = ${dynamic float: t};                                              \
+    vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
+                                                                                \
+    const int num_mv = ${const int: num_mv};                                    \
+    vec2 v, mv[num_mv];                                                         \
+    float mv_w[num_mv];                                                         \
+    @for (k < num_mv) {                                                         \
+        @switch @(k) {                                                          \
+        @case 0:                                                                \
+            v = $fwd(pos_a).xy;                                                 \
+            @break;                                                             \
+        @case 1:                                                                \
+            v = -$bwd(pos_a).xy;                                                \
+            @break;                                                             \
+        @}                                                                      \
+        mv[@k]   = v;                                                           \
+        mv_w[@k] = 1.0;                                                         \
+        /* Skip near-duplicate vectors */                                       \
+        @for (j < @k) {                                                         \
+            if (mv_w[@k] > 0.0 && mv_w[@j] > 0.0 && gather_similar(v, mv[@j])) {\
+                mv_w[@j] += 1.0;                                                \
+                mv_w[@k] = 0.0;                                                 \
+            }                                                                   \
+        @}                                                                      \
+    @}                                                                          \
+                                                                                \
+    color = vec4(0.0);         /* The weighted result of the main gather */     \
+    vec4 fallback = vec4(0.0); /* The color weighted by the consistency alone */\
+    float consistency = 0.0;   /* The mean consistency among candidates */      \
+    float confidence  = 0.0;   /* The mean confidence among candidates */       \
+                                                                                \
+    /* Denominators for the means above */                                      \
+    float color_num = 0.0, fallback_num = 0.0;                                  \
+    float consistency_num = 0.0, confidence_num = 0.0;                          \
+                                                                                \
+    for (int k = 0; k < num_mv; k++) {                                          \
+        if (mv_w[k] == 0.0)                                                     \
+            continue;                                                           \
+        /* Weighted by quality, consistency, or both */                         \
+        float qual, vis, cons;                                                  \
+        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, qual, vis, cons);     \
+        float w   = mv_w[k];                                                    \
+        float wq  = w  * (qual + 0.02);                                         \
+        float wc  = w  * cons;                                                  \
+        float wqc = wq * cons;                                                  \
+        /* The main color and our confidence in it */                           \
+        color           += wqc * col;                                           \
+        color_num       += wqc;                                                 \
+        confidence      += wqc * vis;                                           \
+        confidence_num  += wq;                                                  \
+        /* The fallback color and our confidence in it */                       \
+        fallback        += wc * col;                                            \
+        fallback_num    += wc;                                                  \
+        consistency     += wc;                                                  \
+        consistency_num += w;                                                   \
+    }                                                                           \
+                                                                                \
+    color       /= max(color_num,    1e-6);                                     \
+    fallback    /= max(fallback_num, 1e-6);                                     \
+    consistency /= consistency_num; /* mv_w[0] is always >= 1.0 */              \
+    confidence  /= confidence_num;  /* denom is > 0, see `q` bias */            \
+                                                                                \
+    /* Fallback to a plain weighted sum, or a plain blend if all else fails */  \
+    vec4 blend = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                          \
+    fallback   = $mix(blend, fallback, consistency);                            \
+    color      = $mix(fallback, color, confidence);                             \
+    color      = $mix(blend, color, $gconf);                                    \
+    }
+    // clang-format on
+
+    return true;
+}
+
 bool pl_shader_frame_interp(pl_shader sh,
                             const struct pl_frame_interp_input *input,
                             const struct pl_frame_interp_params *params)
@@ -3011,6 +3157,10 @@ bool pl_shader_frame_interp(pl_shader sh,
     case PL_FRAME_INTERP_QUALITY:
     case PL_FRAME_INTERP_OCCLUSION:
         me_dir = PL_MOTION_BOTH;
+        break;
+    case PL_FRAME_INTERP_GATHER:
+        me_dir = PL_MOTION_BOTH;
+        me_features = PL_MOTION_GLOBAL;
         break;
     case PL_FRAME_INTERP_ALGO_COUNT:
     default:
@@ -3046,6 +3196,8 @@ bool pl_shader_frame_interp(pl_shader sh,
         return frame_interp_map(sh, input, 2, "flow quality", &out_color);
     case PL_FRAME_INTERP_OCCLUSION:
         return frame_interp_map(sh, input, 3, "occlusion", &out_color);
+    case PL_FRAME_INTERP_GATHER:
+        return frame_interp_gather(sh, input, &out_color, params);
     case PL_FRAME_INTERP_ALGO_COUNT:
         break;
     }
