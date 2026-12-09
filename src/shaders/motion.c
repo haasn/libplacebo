@@ -2776,42 +2776,57 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     return true;
 }
 
-// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t, vec4 blend)`:
-// the mix of the frames, each sampled at the position offset by the global
-// motion, scaled by the frame's distance in time to the intermediate frame.
-// Scene changes fade it towards `blend`, the plain blend of the frames at the
-// pixel, which is only used while `*out_conf` is below the scene threshold.
+// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t)`: the mix of
+// the frames, each sampled at the position offset by the global motion,
+// scaled by the frame's distance in time to the intermediate frame. Also
+// returns the global quality of the frame pair in `*out_conf`.
 static ident_t interp_global(pl_shader sh,
                              const struct pl_frame_interp_input *input,
-                             const struct pl_frame_interp_params *params,
                              const struct interp_frames *fr, ident_t *out_conf)
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
-    ident_t conf;
     ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
-                                  tpars->w, tpars->h, &conf);
+                                  tpars->w, tpars->h, out_conf);
     pl_assert(gm);
 
-    const float threshold = PL_CLAMP(params->scene_threshold, 0.0f, 1.0f);
     ident_t fn = sh_fresh(sh, "interp_global");
     // clang-format off
 #pragma GLSLH /* interp_global */                                               \
-    vec4 $fn(vec2 pos_a, vec2 pos_b, float t, vec4 blend)                       \
+    vec4 $fn(vec2 pos_a, vec2 pos_b, float t)                                   \
     {                                                                           \
         /* A pixel in the intermediate frame finds its corresponding pixel in */\
         /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
         vec2 pa = pos_a - t * $gm(pos_a) * ${fr->pt[0]};                        \
         vec2 pb = pos_b + (1.0 - t) * $gm(pos_b) * ${fr->pt[1]};                \
-        vec4 color = ${fr->mix}(pa, pb, t, 1.0, 1.0);                           \
-        @if (threshold > 0.0f) {                                                \
-            color = mix(blend, color,                                           \
-                        smoothstep(0.0, ${float: threshold}, $conf));           \
-        @}                                                                      \
-        return color;                                                           \
+        return ${fr->mix}(pa, pb, t, 1.0, 1.0);                                 \
     }
     // clang-format on
 
-    *out_conf = conf;
+    return fn;
+}
+
+// Defines `vec4 $mix(vec4 a, vec4 b, float q)`, which behaves like mix()
+// but with a constant bias; range [-1.0, 1.0], see `params->strength`.
+static ident_t interp_mix(pl_shader sh, float bias)
+{
+    // Fade in as the q parameter rises from `lo` to `hi`
+    const float lo = PL_CLAMP(-bias, 0.0f, 1.0f);
+    const float hi = PL_CLAMP(1.0f - bias, 0.0f, 1.0f);
+    ident_t fn = sh_fresh(sh, "mix");
+
+    // clang-format off
+#pragma GLSLH /* interp_mix */                                                  \
+    vec4 $fn(vec4 a, vec4 b, float q)                                           \
+    {                                                                           \
+        @if (bias <= -1.0)                                                      \
+            return a;                                                           \
+        @else if (bias >= 1.0)                                                  \
+            return b;                                                           \
+        @else                                                                   \
+            return mix(a, b, smoothstep(${float: lo}, ${float: hi}, q));        \
+    }
+    // clang-format on
+
     return fn;
 }
 
@@ -2836,9 +2851,9 @@ static bool frame_interp_global(pl_shader sh,
         return false;
 
     sh_describe(sh, "frame interpolation (global motion)");
-    ident_t conf, global = interp_global(sh, input, params, &fr, &conf);
+    ident_t conf, global = interp_global(sh, input, &fr, &conf);
+    ident_t mix = interp_mix(sh, params->strength);
     const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
-    const float threshold = PL_CLAMP(params->scene_threshold, 0.0f, 1.0f);
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
@@ -2846,12 +2861,9 @@ static bool frame_interp_global(pl_shader sh,
     {                                                                           \
     float t = ${dynamic float: t};                                              \
     vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
-    vec4 blend = vec4(0.0);                                                     \
-    @if (threshold > 0.0f) {                                                    \
-        if ($conf < ${float: threshold})                                        \
-            blend = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                       \
-    @}                                                                          \
-    color = $global(pos_a, pos_b, t, blend);                                    \
+    vec4 fallback = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                       \
+    color = $global(pos_a, pos_b, t);                                           \
+    color = $mix(fallback, color, $conf);                                       \
     }
     // clang-format on
 
