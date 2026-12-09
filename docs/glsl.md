@@ -476,6 +476,16 @@ may be used to evaluate expressions inside the template loop:
 
 In this case, the `@if` conditional may only reference local (loop) variables.
 
+Similarly, the loop bound may be written as `@(expr)`, or `@var` for a plain
+variable, to evaluate it inside the template, e.g. to nest loops:
+
+```glsl
+@for (i < 4) {
+    @for (j < @i)
+        sum[@i] += weight[@i] * weight[@j];
+@}
+```
+
 #### @switch / @case
 
 This corresponds fairly straightforwardly to a normal switch/case from C:

@@ -195,7 +195,11 @@ class ForLoop(BlockStart):
     def __init__(self, var, op, bound, **kwargs):
         super().__init__(**kwargs)
         self.comps = op == ':'
-        self.bound = self.add_var('uint8_t' if self.comps else 'int', expr=bound)
+        inner = re.fullmatch(r'@\s*(?:\((?P<expr>.+)\)|(?P<var>\w+))\s*', bound)
+        if inner:
+            self.bound = inner['expr'] or inner['var']
+        else:
+            self.bound = self.add_var('uint8_t' if self.comps else 'int', expr=bound)
         self.var   = var
         self.op    = op
 
