@@ -174,8 +174,8 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
 
-// Returns the buffer holding the global motion model, or NULL. The returned
-// buffer is owned by the state object.
+// Returns the buffer holding the global motion model of the frame pair, or
+// NULL. The returned buffer is owned by the state object.
 //
 // The corresponding (PL_DESC_BUF_STORAGE) layout is:
 //
@@ -186,13 +186,13 @@ PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
 //     };
 //
 // The global motion vector at a position `p` of the frame, in normalized
-// coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`.
+// coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`. It
+// points from frame A to frame B; negate it for the backward direction.
 //
 // `global_confidence` is the mean quality of the (non-occluded) vectors.
 //
 // See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
-PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state,
-                                       enum pl_motion_direction dir);
+PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state);
 
 // Returns the scaling factors to adapt the flow field (as returned by
 // `pl_motion_get_flow` and `pl_motion_get_global{,_buf}`) to an arbitrary
@@ -208,10 +208,8 @@ PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
 //
 // Note: This will block until the result is available, and should therefore
 // be avoided except as a debugging aid.
-PL_API bool pl_motion_get_global(pl_shader_obj state,
-                                 enum pl_motion_direction dir,
-                                 float *out_x, float *out_y,
-                                 float *out_confidence);
+PL_API bool pl_motion_get_global(pl_shader_obj state, float *out_x,
+                                 float *out_y, float *out_confidence);
 
 // Algorithm used for frame interpolation when enabled.
 enum pl_frame_interp_algo {

@@ -24,8 +24,7 @@
 // Defines a function `vec2 global(vec2 pos)`, returning the global motion at
 // the texture coordinates `pos`, scaled to `w x h`. If `out_conf` is set, it
 // receives a macro for the `float` confidence of the global motion.
-ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
-                         enum pl_motion_direction dir, int w, int h,
+ident_t sh_motion_global(pl_shader sh, pl_shader_obj state, int w, int h,
                          ident_t *out_conf);
 
 // Defines a macro `vec4 flow(vec2 pos)`, scaled to `w x h`.

@@ -3024,17 +3024,17 @@ static void pl_motion_tests(pl_gpu gpu)
             .state      = &state,
         ), pl_motion_estimate_params( .scale = scale )));
 
+        float fs_x, fs_y;
+        REQUIRE(pl_motion_scale(state, W, H, &fs_x, &fs_y));
+
+        float gx, gy;
+        REQUIRE(pl_motion_get_global(state, &gx, &gy, NULL));
+        REQUIRE_FEQ(fs_x * gx - DX, 0.0, 0.1);
+        REQUIRE_FEQ(fs_y * gy - DY, 0.0, 0.1);
+
         for (int i = 0; i < 2; i++) {
             enum pl_motion_direction dir = i ? PL_MOTION_BACKWARD : PL_MOTION_FORWARD;
             const int dx = i ? -DX : DX, dy = i ? -DY : DY;
-
-            float fs_x, fs_y;
-            REQUIRE(pl_motion_scale(state, W, H, &fs_x, &fs_y));
-
-            float gx, gy;
-            REQUIRE(pl_motion_get_global(state, dir, &gx, &gy, NULL));
-            REQUIRE_FEQ(fs_x * gx - dx, 0.0, 0.1);
-            REQUIRE_FEQ(fs_y * gy - dy, 0.0, 0.1);
 
             pl_tex flow_tex = pl_motion_get_flow(state, dir);
             REQUIRE(flow_tex);

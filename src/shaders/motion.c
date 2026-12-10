@@ -107,8 +107,10 @@ struct sh_motion_obj {
         pl_tex_pyramid input;  // input features
         pl_buf gain;           // brightness gain (float), or NULL
         pl_tex output;         // final flow field, see `pl_motion_get_flow`
-        pl_buf global_flow;    // global flow buffer, or NULL
     } dir[NUM_DIRS];
+
+    // Global motion model of the frame pair, or NULL
+    pl_buf global_flow;
 
     // Passes of the estimation, in the order they run
     PL_ARRAY(struct stage) stages;
@@ -545,10 +547,10 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         pl_pyramid_destroy(gpu, &obj->dir[d].input);
         pl_buf_destroy(gpu, &obj->dir[d].gain);
-        pl_buf_destroy(gpu, &obj->dir[d].global_flow);
     }
     for (int i = 0; i < obj->textures.num; i++)
         pl_pyramid_destroy(gpu, &obj->textures.elem[i]);
+    pl_buf_destroy(gpu, &obj->global_flow);
     pl_buf_destroy(gpu, &obj->scratch.sums);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
@@ -625,19 +627,14 @@ ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
     return fn;
 }
 
-pl_buf pl_motion_get_global_buf(pl_shader_obj state,
-                                enum pl_motion_direction dir)
+pl_buf pl_motion_get_global_buf(pl_shader_obj state)
 {
     struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
                                               struct sh_motion_obj);
-    // `dir` cannot name `PL_MOTION_BOTH`, we can only return one global
-    // motion vector.
-    const int d = dir_index(dir);
-    if (!obj || d < 0 || !(obj->features & PL_MOTION_GLOBAL) ||
-        !obj->valid || !(obj->direction & dir))
+    if (!obj || !(obj->features & PL_MOTION_GLOBAL) || !obj->valid)
         return NULL;
 
-    return obj->dir[d].global_flow;
+    return obj->global_flow;
 }
 
 struct global_buf_data {
@@ -668,12 +665,11 @@ static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
 #undef VAR
 };
 
-ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
-                         enum pl_motion_direction dir, int w, int h,
+ident_t sh_motion_global(pl_shader sh, pl_shader_obj state, int w, int h,
                          ident_t *out_conf)
 {
     float scale_x, scale_y;
-    pl_buf global = pl_motion_get_global_buf(state, dir);
+    pl_buf global = pl_motion_get_global_buf(state);
     if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y)) {
         PL_ERR(sh, "sh_motion_global: no global motion estimate available!");
         return NULL_IDENT;
@@ -703,10 +699,10 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state,
     return gm;
 }
 
-bool pl_motion_get_global(pl_shader_obj state, enum pl_motion_direction dir,
-                          float *out_x, float *out_y, float *out_confidence)
+bool pl_motion_get_global(pl_shader_obj state, float *out_x, float *out_y,
+                          float *out_confidence)
 {
-    pl_buf global = pl_motion_get_global_buf(state, dir);
+    pl_buf global = pl_motion_get_global_buf(state);
     if (!global)
         return false;
 
@@ -2022,14 +2018,13 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
         return false;
 
     const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
-    const enum dir d = s->dir;
     const bool is_refit = s->is_refit;
     const int num_sums = MOTION_GLOBAL_SUMS - is_refit * 2; // no confidence
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
     if (is_refit) {
-        bind_buf(sh, "global_motion_in", obj->dir[d].global_flow,
+        bind_buf(sh, "global_motion_in", obj->global_flow,
                  PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
     }
 
@@ -2107,7 +2102,6 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
                                      struct sh_motion_obj *obj,
                                      const struct stage *s)
 {
-    const enum dir d = s->dir;
     const bool is_refit = s->is_refit;
     const int w = obj->frame_w, h = obj->frame_h;
     const float norm = 2.0f / PL_MAX(w, h);
@@ -2118,7 +2112,7 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
 
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
-    bind_buf(sh, "global_motion_out", obj->dir[d].global_flow,
+    bind_buf(sh, "global_motion_out", obj->global_flow,
              PL_DESC_ACCESS_WRITEONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
     // clang-format off
@@ -2583,20 +2577,16 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                                MOTION_GLOBAL_SUMS * sizeof(int32_t), false))
             goto error;
 
-        for (enum dir d = 0; d < NUM_DIRS; d++) {
-            if (!(direction & (1 << d)))
-                continue;
-            if (!global_buf_create(gpu, &obj->dir[d].global_flow,
-                                   sizeof(struct global_buf_data), true))
-                goto error;
+        if (!global_buf_create(gpu, &obj->global_flow,
+                               sizeof(struct global_buf_data), true))
+            goto error;
 
-            // From the blocks, even if the field is refined
-            pl_tex flow = coarse[d];
-            ADD_STAGE(obj, &flow, motion_global_sum_pass,   d);
-            ADD_STAGE(obj, &flow, motion_global_solve_pass, d);
-            ADD_STAGE(obj, &flow, motion_global_sum_pass,   d, .is_refit = true);
-            ADD_STAGE(obj, &flow, motion_global_solve_pass, d, .is_refit = true);
-        }
+        // From the blocks, even if the field is refined
+        pl_tex flow = coarse[FWD];
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD);
+        ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD);
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD, .is_refit = true);
+        ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD, .is_refit = true);
     }
 
     return true;
@@ -2796,8 +2786,7 @@ static ident_t interp_global(pl_shader sh,
                              const struct interp_frames *fr, ident_t *out_conf)
 {
     const struct pl_tex_params *tpars = &input->a.tex->params;
-    ident_t gm = sh_motion_global(sh, *input->state, PL_MOTION_FORWARD,
-                                  tpars->w, tpars->h, out_conf);
+    ident_t gm = sh_motion_global(sh, *input->state, tpars->w, tpars->h, out_conf);
     if (!gm)
         return NULL_IDENT;
 
@@ -3019,7 +3008,7 @@ static bool frame_interp_gather(pl_shader sh,
 
     ident_t gconf;
     ident_t mix = interp_mix(sh, params->strength);
-    if (!sh_motion_global(sh, state, PL_MOTION_FORWARD, tpars->w, tpars->h, &gconf))
+    if (!sh_motion_global(sh, state, tpars->w, tpars->h, &gconf))
         return false;
 
     sh_describe(sh, "frame interpolation (gather)");
