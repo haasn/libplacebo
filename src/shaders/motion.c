@@ -2937,8 +2937,6 @@ static bool frame_interp_visualize(pl_shader sh,
         else                col = mix(M, R, (fk - 49.0) / 6.0);                 \
         col = vec3(1.0) - rad / (rad + 4.0) * (vec3(1.0) - col);                \
     }                                                                           \
-    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));                        \
-    col = mix(vec3(luma), col, uvq.z);                                          \
     color = vec4(col, 1.0);
     // clang-format on
 
