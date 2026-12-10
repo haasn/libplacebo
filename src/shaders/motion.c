@@ -3035,8 +3035,7 @@ static bool frame_interp_gather(pl_shader sh,
     // clang-format off
 #pragma GLSLH /* frame_interp_gather */                                         \
     vec4 gather_sample(vec2 pos_a, vec2 pos_b, vec2 mv, float t,                \
-                       out float quality, out float visibility,                 \
-                       out float consistency)                                   \
+                       out float quality, out float consistency)                \
     {                                                                           \
         vec2 pa = pos_a - t * mv * ${fr.pt[0]};                                 \
         vec2 pb = pos_b + (1.0 - t) * mv * ${fr.pt[1]};                         \
@@ -3050,9 +3049,8 @@ static bool frame_interp_gather(pl_shader sh,
         float sb = in_b ? exp(-length(fb.xy + mv) / tol) : 0.0;                 \
         consistency = max(sa, sb);                                              \
         quality     = min(in_a ? fa.z : 1.0, in_b ? fb.z : 1.0);                \
-        visibility  = min(in_a ? fa.w : 1.0, in_b ? fb.w : 1.0);                \
         if (!in_a && !in_b)                                                     \
-            quality = visibility = 0.0;                                         \
+            quality = 0.0;                                                      \
         return ${fr.mix}(pa, pb, t, sa + 1e-3, sb + 1e-3);                      \
     }                                                                           \
                                                                                 \
@@ -3106,7 +3104,7 @@ static bool frame_interp_gather(pl_shader sh,
     color = vec4(0.0);         /* The weighted result of the main gather */     \
     vec4 fallback = vec4(0.0); /* The color weighted by the consistency alone */\
     float consistency = 0.0;   /* The best consistency among candidates */      \
-    float confidence  = 0.0;   /* The mean confidence among candidates */       \
+    float confidence  = 0.0;   /* The quality-weighted mean consistency */      \
                                                                                 \
     /* Denominators for the means above */                                      \
     float color_num = 0.0, fallback_num = 0.0, confidence_num = 0.0;            \
@@ -3115,8 +3113,8 @@ static bool frame_interp_gather(pl_shader sh,
         if (mv_w[k] == 0.0)                                                     \
             continue;                                                           \
         /* Weighted by quality, consistency, or both */                         \
-        float qual, vis, cons;                                                  \
-        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, qual, vis, cons);     \
+        float qual, cons;                                                       \
+        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, qual, cons);          \
         float w   = mv_w[k];                                                    \
         float wq  = w  * (qual + 0.02);                                         \
         float wc  = w  * cons;                                                  \
@@ -3124,7 +3122,7 @@ static bool frame_interp_gather(pl_shader sh,
         /* The main color and our confidence in it */                           \
         color           += wqc * col;                                           \
         color_num       += wqc;                                                 \
-        confidence      += wqc * vis;                                           \
+        confidence      += wqc;                                                 \
         confidence_num  += wq;                                                  \
         /* The fallback color and our confidence in it */                       \
         fallback        += wc * col;                                            \
