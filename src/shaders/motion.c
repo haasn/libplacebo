@@ -333,11 +333,11 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // The different seed candidates that the motion search will consider, in the
 // order that breaks ties.
 enum motion_seed_kind {
-    MOTION_SEED_ZERO,
+    MOTION_SEED_PRIOR,
     MOTION_SEED_PARENT,
     MOTION_SEED_PARENT_X, // the parent's horizontal neighbour nearest the block
     MOTION_SEED_PARENT_Y, // the parent's vertical neighbour nearest the block
-    MOTION_SEED_PRIOR,
+    MOTION_SEED_ZERO,
     MOTION_SEED_NUM,
 };
 
@@ -357,7 +357,8 @@ static struct motion_seeds motion_seeds_plan(bool has_parent, bool has_prior)
     for (int i = 0; i < MOTION_SEED_NUM; i++)
         seeds.rank[i] = -1;
 
-    seeds.rank[MOTION_SEED_ZERO] = seeds.num++;
+    if (has_prior)
+        seeds.rank[MOTION_SEED_PRIOR] = seeds.num++;
 
     if (has_parent) {
         seeds.rank[MOTION_SEED_PARENT]   = seeds.num++;
@@ -365,8 +366,7 @@ static struct motion_seeds motion_seeds_plan(bool has_parent, bool has_prior)
         seeds.rank[MOTION_SEED_PARENT_Y] = seeds.num++;
     }
 
-    if (has_prior)
-        seeds.rank[MOTION_SEED_PRIOR] = seeds.num++;
+    seeds.rank[MOTION_SEED_ZERO] = seeds.num++;
 
     return seeds;
 }
