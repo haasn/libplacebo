@@ -555,6 +555,8 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
     }
     for (int i = 0; i < obj->textures.num; i++)
         pl_pyramid_destroy(gpu, &obj->textures.elem[i]);
+    pl_free(obj->textures.elem);
+    pl_free(obj->stages.elem);
     pl_buf_destroy(gpu, &obj->global_flow);
     pl_buf_destroy(gpu, &obj->scratch.sums);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
