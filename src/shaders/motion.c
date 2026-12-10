@@ -1951,11 +1951,6 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
-// The sums of the least squares fit of the global motion model, in this order:
-// the upper triangle of the normal matrix of the basis (1, x, y), then its
-// products with either component of the motion vectors. The first fit also
-// sums the quality of the blocks whose motion stays in the frame, and their
-// number.
 static const struct pl_buffer_var global_sums_var = {
     .var = {
         .name  = "global_sums",
@@ -2008,7 +2003,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     const int dim = MOTION_GLOBAL_WORKGROUP_DIM;
     const float norm = 2.0f / PL_MAX(obj->frame_w, obj->frame_h);
     // The sums are means, so that they cannot overflow
-    const float scale = (float) MOTION_GLOBAL_SCALE / (grid_w * grid_h);
+    const float scale = (float) MOTION_GLOBAL_SCALE / (2 * grid_w * grid_h);
 
     pl_shader sh = pass_begin(dispatch, dim, dim,
                               MOTION_GLOBAL_SUMS * sizeof(int32_t),
@@ -2021,6 +2016,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     const bool is_refit = s->is_refit;
     const int num_sums = MOTION_GLOBAL_SUMS - is_refit * 2; // no confidence
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
+    ident_t other   = bind_tex(sh, "other", s->other);
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
     if (is_refit) {
@@ -2042,9 +2038,13 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     ivec2 grid_size = ivec2(${int: grid_w}, ${int: grid_h});                    \
     ivec2 flow_pos  = ivec2(gl_GlobalInvocationID.xy);                          \
     vec2 size       = vec2(${int: obj->frame_w}, ${int: obj->frame_h});         \
-    vec4 flow = texelFetch($flow_in, min(flow_pos, grid_size - ivec2(1)), 0);   \
+    ivec2 fetch_pos = min(flow_pos, grid_size - ivec2(1));                      \
+    vec4 flow_fwd = texelFetch($flow_in, fetch_pos, 0);                         \
+    vec4 flow_bwd = texelFetch($other,   fetch_pos, 0);                         \
+    flow_bwd.xy = -flow_bwd.xy;                                                 \
     bool valid = all(lessThan(flow_pos, grid_size));                            \
-    float w = valid ? flow.z : 0.0;                                             \
+    float wf = valid ? flow_fwd.z : 0.0;                                        \
+    float wb = valid ? flow_bwd.z : 0.0;                                        \
     const int bs = ${const int: obj->params.block_size_coarse};                 \
     const float scale = ${const float: scale};                                  \
     float norm = ${float: norm};                                                \
@@ -2054,23 +2054,33 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     @if (is_refit) {                                                            \
         vec2 pos = center / (0.5 * size);                                       \
         vec2 fit = global_mat * pos + global_off;                               \
-        if (distance(flow.xy, fit) > ${const float: MOTION_GLOBAL_INLIER_DIST}) \
-            w = 0.0;                                                            \
+        const float dist = ${const float: MOTION_GLOBAL_INLIER_DIST};           \
+        if (distance(flow_fwd.xy, fit) > dist)                                  \
+            wf = 0.0;                                                           \
+        if (distance(flow_bwd.xy, fit) > dist)                                  \
+            wb = 0.0;                                                           \
     @}                                                                          \
     vec2 p = center * norm;                                                     \
-    vec2 mv = flow.xy * norm;                                                   \
+    vec2 mv = (wf * flow_fwd.xy + wb * flow_bwd.xy) * norm;                     \
+    float w = wf + wb;                                                          \
                                                                                 \
-    vec2 to = 0.5 * (lo + hi) + flow.xy;                                        \
-    bool inside = valid && all(greaterThanEqual(to, vec2(0.0))) &&              \
+    /* Content occluded in one direction is still seen by the other one */      \
+    vec2 to   = 0.5 * (lo + hi) + flow_fwd.xy;                                  \
+    vec2 from = 0.5 * (lo + hi) - flow_bwd.xy;                                  \
+    bool in_fwd = valid && all(greaterThanEqual(to, vec2(0.0))) &&              \
                   all(lessThan(to, size));                                      \
+    bool in_bwd = valid && all(greaterThanEqual(from, vec2(0.0))) &&            \
+                  all(lessThan(from, size));                                    \
+    float quality = max(in_fwd ? flow_fwd.z : 0.0, in_bwd ? flow_bwd.z : 0.0);  \
+    bool inside = in_fwd || in_bwd;                                             \
                                                                                 \
     /* Every thread adds to every sum, for the subgroup operations */           \
     float sums[] = float[](                                                     \
         w,             w * p.x,        w * p.y,                                 \
         w * p.x * p.x, w * p.x * p.y,  w * p.y * p.y,                           \
-        w * mv.x,      w * p.x * mv.x, w * p.y * mv.x,                          \
-        w * mv.y,      w * p.x * mv.y, w * p.y * mv.y,                          \
-        inside ? flow.z : 0.0, inside ? 1.0 : 0.0);                             \
+        mv.x,          p.x * mv.x,     p.y * mv.x,                              \
+        mv.y,          p.x * mv.y,     p.y * mv.y,                              \
+        quality,       inside ? 1.0 : 0.0);                                     \
     for (int i = 0; i < num_sums; i++) {                                        \
         @if (has_subgroups) {                                                   \
             /* One thread per sum adds the total of the subgroup */             \
@@ -2583,9 +2593,10 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
         // From the blocks, even if the field is refined
         pl_tex flow = coarse[FWD];
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD);
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD, .other = coarse[BWD]);
         ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD);
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD, .is_refit = true);
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD,
+                  .other = coarse[BWD], .is_refit = true);
         ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD, .is_refit = true);
     }
 
