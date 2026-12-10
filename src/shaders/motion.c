@@ -274,6 +274,11 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // of its pixels landing inside the frame.
 #define MOTION_SEARCH_MIN_INSIDE 4
 
+// Margin by which a seed candidate of the motion search must match a block
+// better than each one before it in `motion_seed_kind` to be picked, as a
+// mean squared error in 8 bit code values.
+#define MOTION_SEED_MARGIN 4.0f
+
 // Relative change in brightness between two frames below which
 // `motion_gain_pass` reports none. Compensating a change this small breaks
 // more exact matches of unchanged content than it fixes.
@@ -331,7 +336,7 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 #define MOTION_GLOBAL_INLIER_DIST 4.0f
 
 // The different seed candidates that the motion search will consider, in the
-// order that breaks ties.
+// order of preference, see `MOTION_SEED_MARGIN`.
 enum motion_seed_kind {
     MOTION_SEED_PRIOR,
     MOTION_SEED_PARENT,
@@ -1399,16 +1404,16 @@ static bool motion_search_pass(pl_dispatch dispatch, struct sh_motion_obj *obj,
         sRef[j + ref_w + 1] = px.w;                                             \
     }                                                                           \
                                                                                 \
-    /* Pick the seed candidate with the lowest SSD, the first one on ties, to   \
-     * center the search window of the block on. */                             \
+    /* Pick the seed candidate with the lowest SSD as the search center. */     \
     @if (nseed > 1) {                                                           \
         barrier();                                                              \
+        const uint margin = ${const uint: MOTION_SEED_MARGIN * bs * bs};        \
         uint best_ssd = 0xFFFFFFFFu;                                            \
         for (int i = 0; i < nseed; i++) {                                       \
             uint ssd = $total_sum2(b, i);                                       \
             @if (is_top)                                                        \
                 ssd = zero_mean_ssd(ssd, $total_sum(b, i));                     \
-            if (ssd < best_ssd) {                                               \
+            if (ssd + margin < best_ssd) {                                      \
                 best_ssd = ssd;                                                 \
                 seed = sd[i];                                                   \
             }                                                                   \
