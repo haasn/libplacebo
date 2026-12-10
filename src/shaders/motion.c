@@ -2145,10 +2145,9 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
     const int num_sums = ${const int: MOTION_GLOBAL_SUMS};                      \
     const float scale = ${const float: MOTION_GLOBAL_SCALE};                    \
     float s[num_sums];                                                          \
-    for (int i = 0; i < num_sums; i++) {                                        \
-        s[i] = float(global_sums[i]) / scale;                                   \
-        global_sums[i] = 0;                                                     \
-    }                                                                           \
+    /* atomicExchange() is a workaround, FXC reorders a plain load and store */ \
+    for (int i = 0; i < num_sums; i++)                                          \
+        s[i] = float(atomicExchange(global_sums[i], 0)) / scale;                \
                                                                                 \
     /* The normal matrix, which both components share. The ridge (Tikhonov   */ \
     /* regularization) keeps the slopes near zero where the blocks do not    */ \
