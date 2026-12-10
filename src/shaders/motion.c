@@ -3100,12 +3100,11 @@ static bool frame_interp_gather(pl_shader sh,
                                                                                 \
     color = vec4(0.0);         /* The weighted result of the main gather */     \
     vec4 fallback = vec4(0.0); /* The color weighted by the consistency alone */\
-    float consistency = 0.0;   /* The mean consistency among candidates */      \
+    float consistency = 0.0;   /* The best consistency among candidates */      \
     float confidence  = 0.0;   /* The mean confidence among candidates */       \
                                                                                 \
     /* Denominators for the means above */                                      \
-    float color_num = 0.0, fallback_num = 0.0;                                  \
-    float consistency_num = 0.0, confidence_num = 0.0;                          \
+    float color_num = 0.0, fallback_num = 0.0, confidence_num = 0.0;            \
                                                                                 \
     for (int k = 0; k < num_mv; k++) {                                          \
         if (mv_w[k] == 0.0)                                                     \
@@ -3125,13 +3124,11 @@ static bool frame_interp_gather(pl_shader sh,
         /* The fallback color and our confidence in it */                       \
         fallback        += wc * col;                                            \
         fallback_num    += wc;                                                  \
-        consistency     += wc;                                                  \
-        consistency_num += w;                                                   \
+        consistency      = max(consistency, cons);                              \
     }                                                                           \
                                                                                 \
     color       /= max(color_num,    1e-6);                                     \
     fallback    /= max(fallback_num, 1e-6);                                     \
-    consistency /= consistency_num; /* mv_w[0] is always >= 1.0 */              \
     confidence  /= confidence_num;  /* denom is > 0, see `q` bias */            \
                                                                                 \
     /* Fallback to a plain weighted sum, or a plain blend if all else fails */  \
