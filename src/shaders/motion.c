@@ -1850,7 +1850,6 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int bs     = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
-    const bool is_last    = s->is_last;
 
     // Each parent vector covers `blocks` x `blocks` vectors, and is scaled by
     // `scale`: the coarse levels are filled from the level above, the refined
@@ -1894,11 +1893,12 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
         /* The confidence is a function of the round-trip distance. */          \
         float conf = dist * ${const float: 1.0f / MOTION_FILL_INLINE_FALLOFF};  \
         conf = exp(-conf * conf);                                               \
-        float found = conf;                                                     \
                                                                                 \
         /* The visibility of a vector is initially equal to its confidence,  */ \
         /* but vectors that leave the frame are always considered visible.   */ \
-        float vis = 1.0, filled = 0.0;                                          \
+        /* `local` indicates how much of the visibility score comes from     */ \
+        /* this pixel, rather than a higher pyramid level.                   */ \
+        float vis = 1.0, local = 1.0;                                           \
         bool lo_inside = all(greaterThanEqual(to, vec2(0.0)));                  \
         bool hi_inside = all(lessThan(to, tex_size));                           \
         if (lo_inside && hi_inside)                                             \
@@ -1910,21 +1910,17 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             ivec2 parent_max = parent_size - 1;                                 \
             ivec2 parent_pos = min(flow_pos / ${const int: blocks}, parent_max);\
             vec4 best = texelFetch($parent, parent_pos, 0);                     \
+            local = best.w;                                                     \
                                                                                 \
-            /* Filling in a vector lowers its confidence more than its       */ \
-            /* visibility, so the gap says how far it was filled in.         */ \
-            filled = clamp(1.0 - best.z / max(best.w, 1e-3), 0.0, 1.0);         \
-            conf = mix(conf, min(conf, best.z), filled);                        \
-                                                                                \
-            /* The vector around the parent that is most visible as found,   */ \
+            /* The vector around the parent with the best quality as found,  */ \
             /* rather than filled in. The parent itself wins ties.           */ \
-            float best_found = min(best.z, best.w);                             \
+            float best_found = best.z * best.w;                                 \
             for (int k = 0; k < 8; k++) {                                       \
                 int i = k < 4 ? k : k + 1;                                      \
                 ivec2 off = ivec2(i % 3, i / 3) - 1;                            \
                 ivec2 neigh = clamp(parent_pos + off, ivec2(0), parent_max);    \
                 vec4 pv = texelFetch($parent, neigh, 0);                        \
-                float f = min(pv.z, pv.w);                                      \
+                float f = pv.z * pv.w;                                          \
                 if (f > best_found) {                                           \
                     best = pv;                                                  \
                     best_found = f;                                             \
@@ -1932,22 +1928,16 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             }                                                                   \
             best.xy *= ${const float: scale};                                   \
                                                                                 \
-            float best_vis = best.w;                                            \
-            if (best_vis > vis) {                                               \
-                float wp = best_vis * (1.0 - vis);                              \
+            if (best.z > vis) {                                                 \
+                float wp = best.z * (1.0 - vis);                                \
                 float fr = wp / (vis + wp);                                     \
-                conf = mix(conf, min(conf, best.z), fr);                        \
+                conf  = mix(conf, min(conf, best.z), fr);                       \
+                local = min(local, 1.0 - fr);                                   \
                 mv = (vis * mv + wp * best.xy) / (vis + wp);                    \
-                vis = (vis * vis + wp * best_vis) / (vis + wp);                 \
             }                                                                   \
         @}                                                                      \
                                                                                 \
-        @if (is_last) {                                                         \
-            /* Store the raw visibility, not the replacement */                 \
-            imageStore($flow_out, flow_pos, vec4(mv, conf, found));             \
-        @} else {                                                               \
-            imageStore($flow_out, flow_pos, vec4(mv, conf, vis));               \
-        @}                                                                      \
+        imageStore($flow_out, flow_pos, vec4(mv, conf, local));                 \
     }
     // clang-format on
 
@@ -2050,8 +2040,11 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     vec4 flow_bwd = texelFetch($other,   fetch_pos, 0);                         \
     flow_bwd.xy = -flow_bwd.xy;                                                 \
     bool valid = all(lessThan(flow_pos, grid_size));                            \
-    float wf = valid ? flow_fwd.z : 0.0;                                        \
-    float wb = valid ? flow_bwd.z : 0.0;                                        \
+    /* The quality of the vectors, as far as they were found */                 \
+    float qf = flow_fwd.z * flow_fwd.w;                                         \
+    float qb = flow_bwd.z * flow_bwd.w;                                         \
+    float wf = valid ? qf : 0.0;                                                \
+    float wb = valid ? qb : 0.0;                                                \
     const int bs = ${const int: obj->params.block_size_coarse};                 \
     const float scale = ${const float: scale};                                  \
     float norm = ${float: norm};                                                \
@@ -2078,7 +2071,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
                   all(lessThan(to, size));                                      \
     bool in_bwd = valid && all(greaterThanEqual(from, vec2(0.0))) &&            \
                   all(lessThan(from, size));                                    \
-    float quality = max(in_fwd ? flow_fwd.z : 0.0, in_bwd ? flow_bwd.z : 0.0);  \
+    float quality = max(in_fwd ? qf : 0.0, in_bwd ? qb : 0.0);                  \
     bool inside = in_fwd || in_bwd;                                             \
                                                                                 \
     /* Every thread adds to every sum, for the subgroup operations */           \

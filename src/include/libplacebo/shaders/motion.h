@@ -160,8 +160,9 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 //   .z   The quality of the vector, from 1.0 for high quality to 0.0 for low
 //        quality vectors. Occluded vectors also have a lowered quality.
 //
-//   .w   How likely the source content of the vector is to be visible in the
-//        target frame, from 1.0 for visible to 0.0 for occluded content.
+//   .w   How much of the vector was found at its own position, rather than
+//        filled in from the coarser levels around it, from 1.0 for found to
+//        0.0 for filled in vectors.
 //
 // Warning: The scale of the flow field may not match the scale of the input
 // frames, and should be multiplied by the factors from pl_motion_scale().
