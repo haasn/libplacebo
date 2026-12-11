@@ -21,6 +21,7 @@
 #include <dxgi1_6.h>
 
 #include "../common.h"
+#include "../log.h"
 
 #define DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P709       ((DXGI_COLOR_SPACE_TYPE)20)
 #define DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P2020      ((DXGI_COLOR_SPACE_TYPE)21)
@@ -57,3 +58,17 @@ char *pl_hresult_to_str_buf(char *buf, size_t buf_size, HRESULT hr);
 
 const char *pl_get_dxgi_csp_name(DXGI_COLOR_SPACE_TYPE csp);
 const char *pl_get_dxgi_format_name(DXGI_FORMAT fmt);
+
+static inline bool is_null_luid(LUID luid)
+{
+    return luid.LowPart == 0 && luid.HighPart == 0;
+}
+
+IDXGIFactory1 *pl_dxgi_create_factory(pl_log log);
+
+IDXGIAdapter1 *pl_dxgi_get_adapter(pl_log log, LUID adapter_luid);
+
+// Log the properties of an adapter, with `api` naming the device that uses
+// it, and return in `software` whether it is a software adapter.
+bool pl_dxgi_log_adapter(pl_log log, IDXGIAdapter1 *adapter, const char *api,
+                         bool *software);

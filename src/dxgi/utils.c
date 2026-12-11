@@ -317,3 +317,153 @@ const char *pl_get_dxgi_csp_name(DXGI_COLOR_SPACE_TYPE csp)
 
     return "<unknown>";
 }
+
+// Windows 8 enum value, not present in mingw-w64 v7
+#define DXGI_ADAPTER_FLAG_SOFTWARE (2)
+
+static INIT_ONCE dxgi_once = INIT_ONCE_STATIC_INIT;
+static __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 = NULL;
+
+IDXGIFactory1 *pl_dxgi_create_factory(pl_log log)
+{
+    IDXGIFactory1 *factory = NULL;
+
+    BOOL bPending = FALSE;
+    InitOnceBeginInitialize(&dxgi_once, 0, &bPending, NULL);
+
+    if (bPending)
+    {
+        HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+        if (dxgi) {
+            pCreateDXGIFactory1 = (void *)
+                GetProcAddress(dxgi, "CreateDXGIFactory1");
+        }
+    }
+
+    InitOnceComplete(&dxgi_once, 0, NULL);
+
+    if (!pCreateDXGIFactory1) {
+        pl_fatal(log, "Failed to load dxgi.dll");
+        return NULL;
+    }
+
+    HRESULT hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **) &factory);
+    if (FAILED(hr)) {
+        pl_fatal(log, "Failed to create DXGI factory: %s", pl_hresult_to_str(hr));
+        return NULL;
+    }
+
+    return factory;
+}
+
+IDXGIAdapter1 *pl_dxgi_get_adapter(pl_log log, LUID adapter_luid)
+{
+    IDXGIAdapter1 *adapter = NULL;
+    HRESULT hr;
+
+    IDXGIFactory1 *factory = pl_dxgi_create_factory(log);
+    if (!factory)
+        return NULL;
+
+    for (int i = 0;; i++) {
+        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr)) {
+            pl_fatal(log, "Failed to enumerate adapters");
+            goto error;
+        }
+
+        DXGI_ADAPTER_DESC1 desc;
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (SUCCEEDED(hr) &&
+            desc.AdapterLuid.LowPart == adapter_luid.LowPart &&
+            desc.AdapterLuid.HighPart == adapter_luid.HighPart)
+        {
+            break;
+        }
+
+        SAFE_RELEASE(adapter);
+    }
+    if (!adapter) {
+        pl_fatal(log, "Adapter with LUID %08lx%08lx not found",
+                 adapter_luid.HighPart, adapter_luid.LowPart);
+    }
+
+error:
+    SAFE_RELEASE(factory);
+    return adapter;
+}
+
+bool pl_dxgi_log_adapter(pl_log log, IDXGIAdapter1 *adapter, const char *api,
+                         bool *software)
+{
+    IDXGIAdapter2 *adapter2 = NULL;
+    char *dev_name = NULL;
+    UINT vendor_id, device_id, revision, subsys_id;
+    LUID adapter_luid;
+    UINT flags;
+
+    HRESULT hr = IDXGIAdapter1_QueryInterface(adapter, &IID_IDXGIAdapter2,
+                                              (void **) &adapter2);
+    if (SUCCEEDED(hr)) {
+        // DXGI 1.2 IDXGIAdapter2::GetDesc2 is preferred over the DXGI 1.1
+        // version because it reports the real adapter information when using
+        // feature level 9 hardware
+        DXGI_ADAPTER_DESC2 desc;
+        hr = IDXGIAdapter2_GetDesc2(adapter2, &desc);
+        SAFE_RELEASE(adapter2);
+        if (FAILED(hr))
+            goto error;
+
+        dev_name = pl_to_utf8(NULL, desc.Description);
+        vendor_id = desc.VendorId;
+        device_id = desc.DeviceId;
+        revision = desc.Revision;
+        subsys_id = desc.SubSysId;
+        adapter_luid = desc.AdapterLuid;
+        flags = desc.Flags;
+    } else {
+        DXGI_ADAPTER_DESC1 desc;
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (FAILED(hr))
+            goto error;
+
+        dev_name = pl_to_utf8(NULL, desc.Description);
+        vendor_id = desc.VendorId;
+        device_id = desc.DeviceId;
+        revision = desc.Revision;
+        subsys_id = desc.SubSysId;
+        adapter_luid = desc.AdapterLuid;
+        flags = desc.Flags;
+    }
+
+    pl_info(log, "%s device properties:", api);
+    pl_info(log, "    Device Name: %s", dev_name);
+    pl_info(log, "    Device ID: %04x:%04x (rev %02x)",
+            vendor_id, device_id, revision);
+    pl_info(log, "    Subsystem ID: %04x:%04x",
+            LOWORD(subsys_id), HIWORD(subsys_id));
+    pl_info(log, "    LUID: %08lx%08lx",
+            adapter_luid.HighPart, adapter_luid.LowPart);
+    pl_free(dev_name);
+
+    LARGE_INTEGER version;
+    hr = IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &version);
+    if (SUCCEEDED(hr)) {
+        pl_info(log, "    Driver version: %u.%u.%u.%u",
+                HIWORD(version.HighPart), LOWORD(version.HighPart),
+                HIWORD(version.LowPart), LOWORD(version.LowPart));
+    }
+
+    // If the primary display adapter is a software adapter, the
+    // DXGI_ADAPTER_FLAG_SOFTWARE flag won't be set, but the device IDs should
+    // still match the Microsoft Basic Render Driver
+    *software = (flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                (vendor_id == 0x1414 && device_id == 0x8c);
+    return true;
+
+error:
+    pl_err(log, "Failed to get the adapter description: %s", pl_hresult_to_str(hr));
+    return false;
+}
