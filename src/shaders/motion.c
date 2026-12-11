@@ -71,7 +71,6 @@ struct stage {
 
     // Only for the inline fill, see `motion_fill_inline`
     pl_tex parent;  // filled field that `input` was refined from, or NULL
-    bool is_last;   // writes the final field
     int block_size;  // pixels of `level` per vector of `input`
     int parent_size; // the same for `parent`
 
@@ -2376,13 +2375,12 @@ static void add_stage(struct sh_motion_obj *obj, pl_tex *input, struct stage sta
 
 static void add_inline_fill(struct sh_motion_obj *obj, enum dir d, int level,
                             int bs, int pbs, pl_tex *field, pl_tex other,
-                            pl_tex parent, pl_tex output, bool is_last)
+                            pl_tex parent, pl_tex output)
 {
     ADD_STAGE(obj, field, motion_fill_inline, d, output,
         .level      = level,
         .other      = other,
         .parent     = parent,
-        .is_last    = is_last,
         .block_size = bs,
         .parent_size = pbs,
     );
@@ -2416,8 +2414,6 @@ static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int w, int h, int levels, pl_tex flow[NUM_DIRS])
 {
-    const bool needs_refine = obj->params.block_size_fine < obj->params.block_size_coarse;
-
     // The search covers the trailing partial blocks as well
     const int bs = obj->params.block_size_coarse;
     const int fw = PL_DIV_UP(w, bs), fh = PL_DIV_UP(h, bs);
@@ -2455,11 +2451,10 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
             );
         }
 
-        const bool is_last = i == 0 && !needs_refine;
         const pl_tex unfilled[NUM_DIRS] = { flow[FWD], flow[BWD] };
         for (enum dir d = 0; d < NUM_DIRS; d++) {
             add_inline_fill(obj, d, i, bs, 2 * bs, &flow[d], unfilled[!d],
-                            parent[d], coarse[d].elem[i], is_last);
+                            parent[d], coarse[d].elem[i]);
 
             if (i == levels - 1)
                 ADD_STAGE(obj, &flow[d], motion_gain_pass, d);
@@ -2497,7 +2492,7 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
             if (!filled)
                 return false;
             add_inline_fill(obj, d, 0, bs, pbs, &flow[d], unfilled[!d],
-                            parent[d], filled, i == 0);
+                            parent[d], filled);
         }
 
         pbs = bs;
