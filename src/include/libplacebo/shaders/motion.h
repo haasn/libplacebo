@@ -74,6 +74,11 @@ struct pl_motion_estimate_params {
     // If set below 1.0, estimate motion at a reduced scale. Useful as a
     // speed vs quality trade-off. Must be in the range [0.5, 1.0].
     float scale;
+
+    // Radius over which the flow quality is averaged, as a fraction of the
+    // frame height. A setting of 0.0 is equivalent to no smoothing, while
+    // a setting of 1.0 collapses to a single global quality score.
+    float quality_radius;
 };
 
 #define PL_MOTION_ESTIMATE_DEFAULTS                                            \
@@ -83,7 +88,8 @@ struct pl_motion_estimate_params {
     .search_radius_coarse   = 4,                                               \
     .search_radius_fine     = 1,                                               \
     .inpaint_threshold      = 0.35,                                            \
-    .scale                  = 1.0,
+    .scale                  = 1.0,                                             \
+    .quality_radius         = 6.25e-2,
 
 #define pl_motion_estimate_params(...)                                         \
     (&(struct pl_motion_estimate_params) {                                     \

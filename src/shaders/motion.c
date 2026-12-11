@@ -84,6 +84,7 @@ struct stage {
     // Only for the global motion fit, see `motion_global_sum_pass`
     bool is_refit; // fits only the blocks that agree with the first fit
     pl_tex weights[NUM_DIRS]; // fields of `level` the blocks are weighted by
+    pl_tex blocks_out; // also store the raw block quality here
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -111,6 +112,9 @@ struct sh_motion_obj {
 
     // Global motion model of the frame pair, or NULL
     pl_buf global_flow;
+
+    // The (blurred) quality map, or NULL to use global quality alone.
+    pl_tex quality;
 
     // Passes of the estimation, in the order they run
     PL_ARRAY(struct stage) stages;
@@ -339,6 +343,9 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // blocks are less affected by local mismatch, but too large ones lock onto
 // repeating patterns too easily.
 #define MOTION_GLOBAL_WEIGHT_LEVEL 2
+
+// Minimum resolution of the blurred quality map, in texels per sigma
+#define MOTION_QUALITY_TEXELS_PER_SIGMA 4
 
 // The different seed candidates that the motion search will consider, in the
 // order of preference, see `MOTION_SEED_MARGIN`.
@@ -740,7 +747,8 @@ static bool params_eq(const struct pl_motion_estimate_params *a,
            a->search_radius_coarse == b->search_radius_coarse &&
            a->search_radius_fine == b->search_radius_fine &&
            a->inpaint_threshold == b->inpaint_threshold &&
-           a->scale == b->scale;
+           a->scale == b->scale &&
+           a->quality_radius == b->quality_radius;
 }
 
 static bool validate(pl_gpu gpu, const struct pl_motion_estimate_input *input,
@@ -2031,6 +2039,10 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
                  PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
     }
 
+    ident_t blocks_out = NULL_IDENT;
+    if (s->blocks_out)
+        blocks_out = bind_img(sh, "blocks_out", s->blocks_out);
+
     // clang-format off
 #pragma GLSLH /* motion_global_sum_pass */                                      \
     const int num_sums = ${const int: num_sums};                                \
@@ -2109,7 +2121,15 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     barrier();                                                                  \
                                                                                 \
     if (tid < num_sums && s_sums[tid] != 0)                                     \
-        atomicAdd(global_sums[tid], s_sums[tid]);
+        atomicAdd(global_sums[tid], s_sums[tid]);                               \
+                                                                                \
+    @if (blocks_out != NULL_IDENT) {                                            \
+        float block_qf = in_fwd ? flow_fwd.z * flow_fwd.w : 0.0;                \
+        float block_qb = in_bwd ? flow_bwd.z * flow_bwd.w : 0.0;                \
+        vec2 block = vec2(max(block_qf, block_qb), inside ? 1.0 : 0.0);         \
+        if (valid)                                                              \
+            imageStore($blocks_out, flow_pos, vec4(block, 0.0, 0.0));           \
+    @}
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
@@ -2183,6 +2203,97 @@ static bool motion_global_solve_pass(pl_dispatch dispatch,
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
         .shader        = &sh,
         .dispatch_size = { 1, 1, 1 },
+    ));
+}
+
+// Standard deviation of the quality blur, in blocks
+static float quality_sigma(const struct sh_motion_obj *obj)
+{
+    const int block_px = obj->params.block_size_coarse;
+    const float radius = obj->params.quality_radius;
+    return radius > 0.0f ? radius * obj->frame_h / block_px : 0.0f;
+}
+
+// Even, so that the blurred texels are centered between two blocks
+static int quality_scale(const struct sh_motion_obj *obj)
+{
+    const float sigma = quality_sigma(obj);
+    if (!sigma)
+        return 1; // not blurred
+    const int scale = sigma / (2 * MOTION_QUALITY_TEXELS_PER_SIGMA);
+    return 2 * PL_MAX(1, scale);
+}
+
+// `s->dir` indicates the direction (0=horizontal, 1=vertical).
+static bool motion_quality_blur(pl_dispatch dispatch, struct sh_motion_obj *obj,
+                                const struct stage *s)
+{
+    const int out_w = s->output->params.w;
+    const int out_h = s->output->params.h;
+
+    const float sigma   = quality_sigma(obj);
+    const float falloff = sigma > 0.0f ? -0.5f / (sigma * sigma) : 0.0f;
+    const int scale     = quality_scale(obj);
+    const int pairs     = ceilf((3.0f * sigma + 0.5f) / 2.0f);
+
+    const bool is_vertical = s->dir == 1;
+    pl_shader sh = pass_begin(dispatch, 8, 8, 0, "motion quality blur %s",
+                              is_vertical ? "vertical" : "horizontal");
+    if (!sh)
+        return false;
+
+    // Mirroring the edges keeps the weights the same for every output texel
+    ident_t in  = sh_bind(sh, s->input, PL_TEX_ADDRESS_MIRROR,
+                          PL_TEX_SAMPLE_LINEAR, "input", NULL, NULL, NULL);
+    ident_t out = bind_img(sh, "output", s->output);
+    if (is_vertical) {
+        bind_buf(sh, "global_motion_in", obj->global_flow,
+                 PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
+    }
+
+    // clang-format off
+#pragma GLSL /* motion_quality_blur */                                          \
+    vec2 in_size    = ${texSize: in};                                           \
+    ivec2 out_size  = ivec2(${int: out_w}, ${int: out_h});                      \
+    ivec2 out_pos   = ivec2(gl_GlobalInvocationID.xy);                          \
+    float falloff   = ${dynamic float: falloff};                                \
+    const int pairs = ${const int: pairs};                                      \
+    @if (is_vertical) {                                                         \
+        const vec2 dir = vec2(0.0, 1.0);                                        \
+    @} else {                                                                   \
+        const vec2 dir = vec2(1.0, 0.0);                                        \
+    @}                                                                          \
+    if (!all(lessThan(out_pos, out_size)))                                      \
+        return;                                                                 \
+                                                                                \
+    /* Center of the output texel, in input texels */                           \
+    vec2 scale  = mix(vec2(1.0), vec2(${dynamic float: scale}), dir);           \
+    vec2 center = (vec2(out_pos) + vec2(0.5)) * scale;                          \
+    vec2 sum = vec2(0.0);                                                       \
+    for (int i = 0; i < pairs; i++) {                                           \
+        /* Two adjacent taps, in a single bilinear sample */                    \
+        float offset0 = 2.0 * float(i) + 0.5;                                   \
+        float offset1 = offset0 + 1.0;                                          \
+        float weight0 = exp(falloff * offset0 * offset0);                       \
+        float weight1 = exp(falloff * offset1 * offset1);                       \
+        float weight  = weight0 + weight1;                                      \
+        vec2 offset   = (offset0 + weight1 / weight) * dir;                     \
+        sum += weight * textureLod($in, (center - offset) / in_size, 0.0).xy;   \
+        sum += weight * textureLod($in, (center + offset) / in_size, 0.0).xy;   \
+    }                                                                           \
+    @if (is_vertical) {                                                         \
+        /* Mean over the blocks inside the frame, if there are any */           \
+        float quality = sum.y > 1e-3 ? sum.x / sum.y : global_conf;             \
+        imageStore($out, out_pos, vec4(quality));                               \
+    @} else {                                                                   \
+        imageStore($out, out_pos, vec4(sum, 0.0, 0.0));                         \
+    @}
+    // clang-format on
+
+    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
+        .shader = &sh,
+        .width  = out_w,
+        .height = out_h,
     ));
 }
 
@@ -2610,6 +2721,18 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
         // From the blocks, even if the field is refined
         pl_tex flow = coarse[FWD];
+        const int flow_w = flow->params.w;
+        const int flow_h = flow->params.h;
+
+        pl_tex quality = NULL;
+        if (params->quality_radius < 1.0f) {
+            /* At radius 1.0, we just use the global quality directly */
+            quality = field_create(gpu, obj, flow_w, flow_h, PL_FMT_FLOAT, 2, 16);
+            if (!quality)
+                goto error;
+            obj->quality = quality;
+        }
+
         ADD_STAGE(obj, &flow, motion_global_sum_pass,
             .other      = coarse[BWD],
             .level      = weights_level,
@@ -2620,9 +2743,28 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             .other      = coarse[BWD],
             .level      = weights_level,
             .weights    = { weights[FWD], weights[BWD] },
+            .blocks_out = quality,
             .is_refit   = true,
         );
         ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
+
+        // Quality blur pass, only if needed (radius == 0.0 implies no blur)
+        if (quality && params->quality_radius > 0.0f) {
+            // The blurred map is smooth, so it can be stored at a lower resolution
+            const int scale = quality_scale(obj);
+            const int out_w = PL_DIV_UP(flow_w, scale);
+            const int out_h = PL_DIV_UP(flow_h, scale);
+            pl_tex tmp = field_create(gpu, obj, out_w, flow_h, PL_FMT_FLOAT, 2, 16);
+            if (!tmp)
+                goto error;
+
+            obj->quality = field_create(gpu, obj, out_w, out_h, PL_FMT_FLOAT, 2, 16);
+            if (!obj->quality)
+                goto error;
+
+            ADD_STAGE(obj, &quality, motion_quality_blur, 0, tmp);
+            ADD_STAGE(obj, &quality, motion_quality_blur, 1, obj->quality);
+        }
     }
 
     return true;
@@ -2867,6 +3009,45 @@ static ident_t interp_mix(pl_shader sh, float bias)
     return fn;
 }
 
+// Defines `float $quality(vec2 pos)`, the quality of the motion around `pos`
+static ident_t interp_quality(pl_shader sh, const struct pl_frame_interp_input *input)
+{
+    const pl_shader_obj state = *input->state;
+    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
+                                              struct sh_motion_obj);
+
+    ident_t fn = sh_fresh(sh, "quality");
+    if (!obj->quality) {
+        /* Fall back to global quality average instead */
+        ident_t gconf;
+        if (!sh_motion_global(sh, state, obj->frame_w, obj->frame_h, &gconf))
+            return NULL_IDENT;
+        GLSLH("#define "$"(pos) "$"\n", fn, gconf);
+        return fn;
+    }
+
+    pl_tex tex = obj->quality;
+    ident_t quality = bind_tex_linear(sh, "quality", tex, NULL, NULL);
+    if (!quality)
+        return NULL_IDENT;
+
+    // The blocks span past the edges of the frame
+    const int texel_px  = obj->params.block_size_coarse * quality_scale(obj);
+    const float scale_x = (float) obj->frame_w / (tex->params.w * texel_px);
+    const float scale_y = (float) obj->frame_h / (tex->params.h * texel_px);
+
+    // clang-format off
+#pragma GLSLH /* interp_quality */                                              \
+    float $fn(vec2 pos)                                                         \
+    {                                                                           \
+        vec2 blocks_scale = vec2(${float: scale_x}, ${float: scale_y});         \
+        return texture($quality, pos * blocks_scale).x;                         \
+    }
+    // clang-format on
+
+    return fn;
+}
+
 // Mixes the two frames along the global motion, see `interp_global`
 static bool frame_interp_global(pl_shader sh,
                                 const struct pl_frame_interp_input *input,
@@ -3038,9 +3219,9 @@ static bool frame_interp_gather(pl_shader sh,
         return false;
     }
 
-    ident_t gconf;
     ident_t mix = interp_mix(sh, params->strength);
-    if (!sh_motion_global(sh, state, tpars->w, tpars->h, &gconf))
+    ident_t quality = interp_quality(sh, input);
+    if (!quality)
         return false;
 
     sh_describe(sh, "frame interpolation (gather)");
@@ -3154,7 +3335,7 @@ static bool frame_interp_gather(pl_shader sh,
     vec4 blend = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                          \
     fallback   = $mix(blend, fallback, consistency);                            \
     color      = $mix(fallback, color, confidence);                             \
-    color      = $mix(blend, color, $gconf);                                    \
+    color      = $mix(blend, color, $quality(pos_a));                           \
     }
     // clang-format on
 

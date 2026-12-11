@@ -456,6 +456,10 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                               &mpar->inpaint_threshold, 1.0, 0.05, 0.01);
             nk_property_float(nk, "Resolution scale", 0.5, &mpar->scale,
                               1.0, 0.10, 0.01);
+            float radius_pct = mpar->quality_radius * 100.0f;
+            nk_property_float(nk, "Quality radius (%)", 0.0, &radius_pct, 100.0,
+                              0.5, 0.1);
+            mpar->quality_radius = radius_pct / 100.0f;
             nk_property_float(nk, "Strength", -1.0, &ipar->strength, 1.0,
                               0.05, 0.01);
             nk_property_int(nk, "Trace steps", 0, &ipar->trace_steps, 16, 1, 1);

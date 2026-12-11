@@ -1289,6 +1289,8 @@ const struct pl_opt_t pl_option_list[] = {
               frame_interp_params.motion.inpaint_threshold, .max = 1.0),
     OPT_FLOAT("motion_scale", "Motion estimation resolution scale",
               frame_interp_params.motion.scale, .min = 0.5, .max = 1.0),
+    OPT_FLOAT("motion_quality_radius", "Motion estimation quality radius",
+              frame_interp_params.motion.quality_radius, .max = 1.0),
 
     // Misc renderer settings
     OPT_NAMED("error_diffusion", "Error diffusion kernel", params.error_diffusion,
