@@ -80,7 +80,7 @@ struct stage {
     int bpgx, bpgy; // dimensions of the tile of blocks of each work group
 
     // Only for the inpainting, see `motion_inpaint`
-    pl_tex_pyramid pyramid; // most visible vectors of the blocks of each level
+    pl_tex_pyramid pyramid; // best vectors of the blocks of each level
 
     // Only for the global motion fit, see `motion_global_sum_pass`
     bool is_refit; // fits only the blocks that agree with the first fit
@@ -2202,16 +2202,16 @@ static bool motion_inpaint_reduce(pl_dispatch dispatch,
     ivec2 in_size  = ivec2(${int: in_w},  ${int: in_h});                        \
     ivec2 flow_pos = ivec2(gl_GlobalInvocationID.xy);                           \
     if (all(lessThan(flow_pos, out_size))) {                                    \
-        vec4 best = vec4(0.0, 0.0, 0.0, -1.0);                                  \
+        vec4 best = vec4(0.0, 0.0, -1.0, 0.0);                                  \
         float least = 1.0;                                                      \
         for (int j = 0; j < 4; j++) {                                           \
             ivec2 in_pos = 2 * flow_pos + ivec2(j & 1, j >> 1);                 \
             vec4 f = texelFetch($flow_in, min(in_pos, in_size - ivec2(1)), 0);  \
-            least = min(least, f.w);                                            \
-            if (f.w > best.w)                                                   \
+            least = min(least, f.z);                                            \
+            if (f.z > best.z)                                                   \
                 best = f;                                                       \
         }                                                                       \
-        imageStore($flow_out, flow_pos, vec4(best.xy, least, best.w));          \
+        imageStore($flow_out, flow_pos, vec4(best.xyz, least));                 \
     }
     // clang-format on
 
@@ -2251,13 +2251,13 @@ static bool motion_inpaint(pl_dispatch dispatch, struct sh_motion_obj *obj,
     vec2 fill_mv = vec2(0.0), mv_i;                                             \
     float fill_vis = 0.0, vis_i, near_i;                                        \
     bool inside = all(lessThan(base_pos, base_size));                           \
-    if (inside && texelFetch($base, base_pos, 0).z < thresh) {
+    if (inside && texelFetch($base, base_pos, 0).w < thresh) {
     // clang-format on
 
     for (int i = top; i >= 0; i--) {
         pl_tex lvl_tex = s->pyramid.elem[i];
         ident_t lvl = i ? bind_tex(sh, "lvl", lvl_tex) : base;
-        ident_t vis_quad = i ? sh_tex_quad(sh, 0x8, lvl, &lvl_tex->params)
+        ident_t vis_quad = i ? sh_tex_quad(sh, 0x4, lvl, &lvl_tex->params)
                              : NULL_IDENT;
         const int lvl_w = lvl_tex->params.w, lvl_h = lvl_tex->params.h;
         // The blocks of level `i` span 2^(i + 1) texels
@@ -2285,7 +2285,7 @@ static bool motion_inpaint(pl_dispatch dispatch, struct sh_motion_obj *obj,
             vis_i = vq[best];                                                   \
             @} else {                                                           \
             ivec2 lvl_pos = min(base_pos, lmax);                                \
-            vis_i = texelFetch($lvl, lvl_pos, 0).w;                             \
+            vis_i = texelFetch($lvl, lvl_pos, 0).z;                             \
             @}                                                                  \
             mv_i = texelFetch($lvl, lvl_pos, 0).xy;                             \
             near_i = vis_i * ${const float: falloff};                           \
@@ -2313,7 +2313,7 @@ static bool motion_inpaint(pl_dispatch dispatch, struct sh_motion_obj *obj,
         if (any(greaterThanEqual(flow_pos, grid_size)))                         \
             continue;                                                           \
         vec4 res = texelFetch($flow_in, flow_pos, 0);                           \
-        float vis = res.w;                                                      \
+        float vis = res.z;                                                      \
         if (vis < thresh && fill_vis > vis)                                     \
             res.xy = (vis * res.xy + fill_vis * fill_mv) / (vis + fill_vis);    \
         imageStore($flow_out, flow_pos, res);                                   \

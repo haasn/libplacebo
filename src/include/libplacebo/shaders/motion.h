@@ -67,8 +67,8 @@ struct pl_motion_estimate_params {
     int search_radius_coarse;
     int search_radius_fine;
 
-    // If nonzero, vectors whose visibility is below this threshold are blended
-    // with those of more visible content around them. Valid range is [0,1].
+    // If nonzero, vectors whose quality is below this threshold are blended
+    // with those of higher quality around them. Valid range is [0,1].
     float inpaint_threshold;
 
     // If set below 1.0, estimate motion at a reduced scale. Useful as a
