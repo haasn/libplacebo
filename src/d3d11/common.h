@@ -18,35 +18,11 @@
 #pragma once
 
 #include "../common.h"
+#include "../dxgi/debug.h"
 #include "../log.h"
-
-#ifdef PL_HAVE_DXGI_DEBUG
-#include <dxgidebug.h>
-#endif
 
 #include <libplacebo/d3d11.h>
 
-struct dxgi_debug_params {
-    const GUID *producer;
-
-    const int *deny_ids;
-    int num_deny_ids;
-
-    // Returns the log level of a message, or PL_LOG_NONE to use its severity
-    enum pl_log_level (*log_level)(int id);
-};
-
-struct dxgi_debug {
-    pl_log log;
-    const struct dxgi_debug_params *params;
-
-#ifdef PL_HAVE_DXGI_DEBUG
-    IDXGIDebug *debug;
-    IDXGIInfoQueue *iqueue;
-    uint64_t last_discarded; // Last count of discarded messages
-    DXGI_INFO_QUEUE_MESSAGE *msg;
-#endif
-};
 
 // Shared struct used to hold the D3D11 device and associated interfaces
 struct d3d11_ctx {
