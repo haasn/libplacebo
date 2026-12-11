@@ -1673,8 +1673,13 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
     for (int i = 0; i < PL_ARRAY_SIZE(vk_inst_funs); i++)
         load_vk_fun(vk, &vk_inst_funs[i]);
 
+    VkPhysicalDeviceDriverProperties driver_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+
     VkPhysicalDeviceIDPropertiesKHR id_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES_KHR,
+        .pNext = &driver_props,
     };
 
     VkPhysicalDeviceProperties2KHR prop = {
@@ -1685,14 +1690,10 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
     pl_assert(vk->GetPhysicalDeviceProperties2);
     vk->GetPhysicalDeviceProperties2(vk->physd, &prop);
     vk->props = prop.properties;
+    vk->driver_props = driver_props;
 
     PL_INFO(vk, "Imported vulkan device properties:");
-    PL_INFO(vk, "    Device Name: %s", prop.properties.deviceName);
-    PL_INFO(vk, "    Device ID: %"PRIx32":%"PRIx32, prop.properties.vendorID,
-            prop.properties.deviceID);
-    PL_INFO(vk, "    Device UUID: %s", PRINT_UUID(id_props.deviceUUID));
-    PL_INFO(vk, "    Driver version: %"PRIx32, prop.properties.driverVersion);
-    PL_INFO(vk, "    API version: %d.%d.%d", PRINTF_VER(prop.properties.apiVersion));
+    print_device_props(vk, &id_props);
 
     vk->api_ver = prop.properties.apiVersion;
     if (params->max_api_version) {
