@@ -83,6 +83,7 @@ struct stage {
 
     // Only for the global motion fit, see `motion_global_sum_pass`
     bool is_refit; // fits only the blocks that agree with the first fit
+    pl_tex weights[NUM_DIRS]; // fields of `level` the blocks are weighted by
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -333,6 +334,11 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Distance, in flow pixels, from the first fit of the global motion beyond
 // which the refit leaves out a block, as moving independently of the camera.
 #define MOTION_GLOBAL_INLIER_DIST 4.0f
+
+// Pyramid level to take the quality from, for the global motion fit. Larger
+// blocks are less affected by local mismatch, but too large ones lock onto
+// repeating patterns too easily.
+#define MOTION_GLOBAL_WEIGHT_LEVEL 2
 
 // The different seed candidates that the motion search will consider, in the
 // order of preference, see `MOTION_SEED_MARGIN`.
@@ -2013,6 +2019,11 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     const int num_sums = MOTION_GLOBAL_SUMS - is_refit * 2; // no confidence
     ident_t flow_in = bind_tex(sh, "flow_in", s->input);
     ident_t other   = bind_tex(sh, "other", s->other);
+    // At L0, the weights are the fields themselves, which can only be bound once
+    ident_t wfwd = s->level ? bind_tex(sh, "weights_fwd", s->weights[FWD]) : flow_in;
+    ident_t wbwd = s->level ? bind_tex(sh, "weights_bwd", s->weights[BWD]) : other;
+    const int weights_w = s->weights[FWD]->params.w;
+    const int weights_h = s->weights[FWD]->params.h;
     bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
              &global_sums_var, 1);
     if (is_refit) {
@@ -2039,9 +2050,14 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     vec4 flow_bwd = texelFetch($other,   fetch_pos, 0);                         \
     flow_bwd.xy = -flow_bwd.xy;                                                 \
     bool valid = all(lessThan(flow_pos, grid_size));                            \
-    /* The quality of the vectors, as far as they were found */                 \
-    float qf = flow_fwd.z * flow_fwd.w;                                         \
-    float qb = flow_bwd.z * flow_bwd.w;                                         \
+    /* The quality of the vectors, taken from the coarser parents */            \
+    ivec2 weights_size = ivec2(${int: weights_w}, ${int: weights_h});           \
+    ivec2 weights_pos = min(fetch_pos >> ${const int: s->level},                \
+                            weights_size - ivec2(1));                           \
+    vec4 weight_fwd = texelFetch($wfwd, weights_pos, 0);                        \
+    vec4 weight_bwd = texelFetch($wbwd, weights_pos, 0);                        \
+    float qf = weight_fwd.z * weight_fwd.w;                                     \
+    float qb = weight_bwd.z * weight_bwd.w;                                     \
     float wf = valid ? qf : 0.0;                                                \
     float wb = valid ? qb : 0.0;                                                \
     const int bs = ${const int: obj->params.block_size_coarse};                 \
@@ -2411,8 +2427,10 @@ static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
     return true;
 }
 
+// Returns the filled fields of level `weights_level` in `weights`
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
-                                int w, int h, int levels, pl_tex flow[NUM_DIRS])
+                                int w, int h, int levels, pl_tex flow[NUM_DIRS],
+                                int weights_level, pl_tex weights[NUM_DIRS])
 {
     // The search covers the trailing partial blocks as well
     const int bs = obj->params.block_size_coarse;
@@ -2461,6 +2479,8 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
         }
     }
 
+    for (enum dir d = 0; d < NUM_DIRS; d++)
+        weights[d] = coarse[d].elem[weights_level];
     return true;
 }
 
@@ -2540,9 +2560,12 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .storable   = fmt->caps & PL_FMT_CAP_STORABLE,
     );
 
+    // The level of the search pyramid to take the weights from
+    const int weights_level = PL_MIN(MOTION_GLOBAL_WEIGHT_LEVEL, levels - 1);
+
     // The latest field of each direction, that the next stages start from
-    pl_tex field[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, w, h, levels, field))
+    pl_tex field[NUM_DIRS] = {0}, weights[NUM_DIRS] = {0};
+    if (!motion_setup_search(gpu, obj, w, h, levels, field, weights_level, weights))
         goto error;
 
     const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
@@ -2588,11 +2611,19 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
         // From the blocks, even if the field is refined
         pl_tex flow = coarse[FWD];
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD, .other = coarse[BWD]);
-        ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD);
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,   FWD,
-                  .other = coarse[BWD], .is_refit = true);
-        ADD_STAGE(obj, &flow, motion_global_solve_pass, FWD, .is_refit = true);
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,
+            .other      = coarse[BWD],
+            .level      = weights_level,
+            .weights    = { weights[FWD], weights[BWD] },
+        );
+        ADD_STAGE(obj, &flow, motion_global_solve_pass);
+        ADD_STAGE(obj, &flow, motion_global_sum_pass,
+            .other      = coarse[BWD],
+            .level      = weights_level,
+            .weights    = { weights[FWD], weights[BWD] },
+            .is_refit   = true,
+        );
+        ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
     }
 
     return true;
