@@ -11,6 +11,8 @@ VAR_PATTERN = re.compile(flags=re.VERBOSE, pattern=r'''
                 (?:float|u?int)         # base type
           | swizzle                     # swizzle mask
           | (?:b|i|u)?vecType           # vector type (for mask)
+          | texSize                     # texture size (for texture)
+          | texFetch                    # texel fetch (for texture)
         )):)?
         (?P<expr>[^{}]+)
       }
@@ -21,11 +23,13 @@ VAR_PATTERN = re.compile(flags=re.VERBOSE, pattern=r'''
 class FmtSpec(object):
     def __init__(self, ctype='ident_t', fmtstr='_%hx',
                  wrap_expr=lambda name, expr: expr,
-                 fmt_expr=lambda name: name):
+                 fmt_expr=lambda name: name,
+                 name=None):
         self.ctype     = ctype
         self.fmtstr    = fmtstr
         self.wrap_expr = wrap_expr
         self.fmt_expr  = fmt_expr
+        self.name      = name
 
     @staticmethod
     def wrap_var(type, dynamic=False):
@@ -33,6 +37,10 @@ class FmtSpec(object):
             return lambda name, expr: f'sh_var_{type}(sh, "{name}", {expr}, true)'
         else:
             return lambda name, expr: f'sh_const_{type}(sh, "{name}", {expr})'
+
+    @staticmethod
+    def wrap_sh(fn):
+        return lambda name, expr: f'{fn}(sh, {expr})'
 
     @staticmethod
     def wrap_fn(fn):
@@ -63,6 +71,10 @@ VAR_TYPES = {
     'ivecType':         FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_int_type')),
     'uvecType':         FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_uint_type')),
     'vecType':          FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_float_type')),
+
+    # texture macros
+    'texSize':          FmtSpec(name='tex_size', wrap_expr=FmtSpec.wrap_sh('sh_tex_size')),
+    'texFetch':         FmtSpec(name='tex_fetch', wrap_expr=FmtSpec.wrap_sh('sh_tex_fetch')),
 }
 
 def stringify(value, strip):
@@ -119,9 +131,9 @@ class GLSLLine(Statement):
         type = match['type']
         name = match['name']
         expr = match['expr'] or name
-        name = name or slugify(expr)
+        fmt  = VAR_TYPES[type or 'ident']
+        name = fmt.name or name or slugify(expr)
 
-        fmt = VAR_TYPES[type or 'ident']
         self.refs.append(fmt.fmt_expr(self.add_var(
             ctype = fmt.ctype,
             expr  = fmt.wrap_expr(name, expr),

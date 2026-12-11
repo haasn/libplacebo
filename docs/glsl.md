@@ -404,6 +404,15 @@ corresponding vector type:
 ${vecType: comp_mask} tmp = color.${swizzle: comp_mask};
 ```
 
+For accessing textures of any sampler type, the special types `texSize` and
+`texFetch` turn a texture into a macro. The first gives the size of the texture
+in texels per unit of its sampling coordinates, the second fetches a texel:
+
+```glsl
+vec2 size  = ${texSize: tex};
+vec4 texel = ${texFetch: tex}(ivec2(gl_FragCoord.xy));
+```
+
 ### Macro directives
 
 Lines beginning with `@` are not included in the GLSL as-is, but instead parsed

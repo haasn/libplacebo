@@ -579,6 +579,42 @@ ident_t sh_bind(pl_shader sh, pl_tex tex,
     return itex;
 }
 
+// Returns the sampler type of the texture `tex`, which is either bound to `sh`
+// or the sampler that `sh` takes as its input.
+static enum pl_sampler_type tex_sampler_type(pl_shader sh, ident_t tex)
+{
+    for (int i = 0; i < sh->descs.num; i++) {
+        const struct pl_shader_desc *sd = &sh->descs.elem[i];
+        if (sh_ident_unpack(sd->desc.name) == tex)
+            return ((pl_tex) sd->binding.object)->sampler_type;
+    }
+
+    pl_assert(sh->input == PL_SHADER_SIG_SAMPLER);
+    return sh->sampler_type;
+}
+
+ident_t sh_tex_size(pl_shader sh, ident_t tex)
+{
+    ident_t size = sh_fresh(sh, "tex_size");
+    if (tex_sampler_type(sh, tex) == PL_SAMPLER_RECT) {
+        GLSLH("#define "$" vec2(1.0) \n", size);
+    } else {
+        GLSLH("#define "$" vec2(textureSize("$", 0)) \n", size, tex);
+    }
+    return size;
+}
+
+ident_t sh_tex_fetch(pl_shader sh, ident_t tex)
+{
+    ident_t fetch = sh_fresh(sh, "tex_fetch");
+    if (tex_sampler_type(sh, tex) == PL_SAMPLER_RECT) {
+        GLSLH("#define "$"(pos) texelFetch("$", pos) \n", fetch, tex);
+    } else {
+        GLSLH("#define "$"(pos) texelFetch("$", pos, 0) \n", fetch, tex);
+    }
+    return fetch;
+}
+
 bool sh_buf_desc_append(void *alloc, pl_gpu gpu,
                         struct pl_shader_desc *buf_desc,
                         struct pl_var_layout *out_layout,

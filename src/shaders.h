@@ -204,6 +204,17 @@ ident_t sh_bind(pl_shader sh, pl_tex tex,
                 const char *name, const pl_rect2df *rect,
                 ident_t *out_pos, ident_t *out_pt);
 
+// Returns a macro that gives a vec2 holding the size of the texture `tex`, in
+// texels per unit of its sampling coordinates. `tex` is either bound to `sh` or
+// the sampler that `sh` takes as its input. Available as `${texSize: tex}` in
+// #pragma GLSL.
+ident_t sh_tex_size(pl_shader sh, ident_t tex);
+
+// Returns a function-like macro `fetch(pos)` that loads the texel at the
+// integer coordinates `pos` of the texture `tex`. Available as
+// `${texFetch: tex}` in #pragma GLSL.
+ident_t sh_tex_fetch(pl_shader sh, ident_t tex);
+
 // Incrementally build up a buffer by adding new variable elements to the
 // buffer, resizing buf.buffer_vars if necessary. Returns whether or not the
 // variable could be successfully added (which may fail if you try exceeding
