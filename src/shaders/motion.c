@@ -2905,8 +2905,7 @@ static bool frame_interp_global(pl_shader sh,
     return true;
 }
 
-// Draws the forward flow with the Middlebury color wheel, desaturated towards
-// gray where its quality is low
+// Draws the forward flow with the Middlebury color wheel
 static bool frame_interp_visualize(pl_shader sh,
                                    const struct pl_frame_interp_input *input,
                                    const struct pl_color_space *out_color)
@@ -2949,8 +2948,7 @@ static bool frame_interp_visualize(pl_shader sh,
     const vec3 R = vec3(1.0, 0.0, 0.0), Y = vec3(1.0, 1.0, 0.0),                \
                G = vec3(0.0, 1.0, 0.0), C = vec3(0.0, 1.0, 1.0),                \
                B = vec3(0.0, 0.0, 1.0), M = vec3(1.0, 0.0, 1.0);                \
-    vec3 uvq = $flow($pos).xyz;                                                 \
-    vec2 uv = uvq.xy;                                                           \
+    vec2 uv = $flow($pos).xy;                                                   \
     float rad = length(uv);                                                     \
     vec3 col = vec3(1.0);                                                       \
     if (rad > 0.0) {                                                            \

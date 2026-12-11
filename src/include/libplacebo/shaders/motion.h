@@ -226,7 +226,7 @@ enum pl_frame_interp_algo {
     // --- Debugging aids to visualize the flow field and metadata
 
     // Visualize the flow field using the Middlebury color wheel, with the
-    // flow quality as saturation.
+    // magnitude of the motion as saturation.
     PL_FRAME_INTERP_VISUALIZE,
 
     // Visualize the flow quality of the forward and backward fields, in
