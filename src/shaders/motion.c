@@ -3204,6 +3204,34 @@ static bool frame_interp_map(pl_shader sh,
     return true;
 }
 
+// Visualize the local quality map
+static bool frame_interp_quality(pl_shader sh,
+                                 const struct pl_frame_interp_input *input,
+                                 const struct pl_color_space *out_color)
+{
+    const struct pl_tex_params *tpars = &input->a.tex->params;
+    if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
+        return false;
+
+    ident_t quality = interp_quality(sh, input);
+    ident_t pos = sh_attr_vec2(sh, "pos", &(pl_rect2df) { 0, 0, 1, 1 });
+    if (!quality || !pos)
+        return false;
+
+    sh_describe(sh, "frame interpolation (visualize quality)");
+
+    // clang-format off
+#pragma GLSL /* pl_shader_frame_interp (visualize quality) */                   \
+    float q = 1.0 - $quality($pos);                                             \
+    vec4 color = vec4(vec3(q), 1.0);
+    // clang-format on
+
+    struct pl_color_space csp = pl_color_space_srgb;
+    pl_color_space_infer(&csp);
+    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(csp, *out_color));
+    return true;
+}
+
 // Gathers every pixel from both frames along a handful of vectors
 static bool frame_interp_gather(pl_shader sh,
                                 const struct pl_frame_interp_input *input,
@@ -3371,11 +3399,11 @@ bool pl_shader_frame_interp(pl_shader sh,
     case PL_FRAME_INTERP_VISUALIZE:
         me_dir = PL_MOTION_FORWARD;
         break;
-    case PL_FRAME_INTERP_QUALITY:
     case PL_FRAME_INTERP_OCCLUSION:
         me_dir = PL_MOTION_BOTH;
         break;
     case PL_FRAME_INTERP_GATHER:
+    case PL_FRAME_INTERP_QUALITY:
         me_dir = PL_MOTION_BOTH;
         me_features = PL_MOTION_GLOBAL;
         break;
@@ -3412,10 +3440,10 @@ bool pl_shader_frame_interp(pl_shader sh,
         ok = frame_interp_visualize(sh, input, &out_color);
         break;
     case PL_FRAME_INTERP_QUALITY:
-        ok = frame_interp_map(sh, input, 2, "flow quality", &out_color);
+        ok = frame_interp_quality(sh, input, &out_color);
         break;
     case PL_FRAME_INTERP_OCCLUSION:
-        ok = frame_interp_map(sh, input, 3, "occlusion", &out_color);
+        ok = frame_interp_map(sh, input, 2, "occlusion", &out_color);
         break;
     case PL_FRAME_INTERP_GATHER:
         ok = frame_interp_gather(sh, input, &out_color, params);

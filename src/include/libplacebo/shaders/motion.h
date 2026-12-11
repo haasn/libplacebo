@@ -235,8 +235,7 @@ enum pl_frame_interp_algo {
     // magnitude of the motion as saturation.
     PL_FRAME_INTERP_VISUALIZE,
 
-    // Visualize the flow quality of the forward and backward fields, in
-    // magenta and cyan respectively.
+    // Visualize the (local) flow quality of the frame pair.
     PL_FRAME_INTERP_QUALITY,
 
     // Visualize the occlusion maps of the forward and backward fields, in
