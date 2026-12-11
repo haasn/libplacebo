@@ -29,6 +29,24 @@
 #define DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P2020    ((DXGI_COLOR_SPACE_TYPE)23)
 #define DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020 ((DXGI_COLOR_SPACE_TYPE)24)
 
+// DDK value. Apparently some D3D functions can return this instead of the
+// proper user-mode error code. See:
+// https://docs.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present
+#define D3DDDIERR_DEVICEREMOVED (0x88760870)
+
+// Convenience macro for checking HRESULTs and handling errors with a custom
+// after_error function.
+#define CHECK_HR(ctx, after_error, call)                                  \
+    do {                                                                  \
+        HRESULT hr_ = (call);                                             \
+        if (FAILED(hr_)) {                                                \
+            hr_ = after_error(ctx, hr_);                                  \
+            PL_ERR(ctx, "%s: %s (%s:%d)", #call, pl_hresult_to_str(hr_),  \
+                   __FILE__, __LINE__);                                   \
+            goto error;                                                   \
+        }                                                                 \
+    } while (0);
+
 // Conditionally release a COM interface and set the pointer to NULL
 #define SAFE_RELEASE(iface)                   \
     do {                                      \
