@@ -134,28 +134,25 @@ const struct d3d_format pl_d3d11_formats[] = {
 #undef REGFMT
 #undef FMT
 
-void pl_d3d11_setup_formats(struct pl_gpu_t *gpu)
+// Returns whether the device knows a format, and its D3D11_FORMAT_SUPPORT and
+// D3D11_FORMAT_SUPPORT2 flags
+typedef bool (*d3d_format_support_fn)(pl_gpu gpu, const struct d3d_format *fmt,
+                                      UINT *sup, UINT *sup2);
+
+// `blit_compute` says whether blits are emulated with a compute pass, which
+// needs storable textures, or with a raster pass
+static void pl_dxgi_setup_formats(struct pl_gpu_t *gpu,
+                                  d3d_format_support_fn get_support,
+                                  bool blit_compute)
 {
-    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
     PL_ARRAY(pl_fmt) formats = {0};
-    HRESULT hr;
 
     for (int i = 0; pl_d3d11_formats[i].dxfmt; i++) {
         const struct d3d_format *d3d_fmt = &pl_d3d11_formats[i];
 
-        // The Direct3D 11.0 debug layer will segfault if CheckFormatSupport is
-        // called on a format it doesn't know about
-        if (pl_d3d11_formats[i].minor > p->minor)
+        UINT sup = 0, sup2 = 0;
+        if (!get_support(gpu, d3d_fmt, &sup, &sup2))
             continue;
-
-        UINT sup = 0;
-        hr = ID3D11Device_CheckFormatSupport(p->dev, d3d_fmt->dxfmt, &sup);
-        if (FAILED(hr))
-            continue;
-
-        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 sup2 = { .InFormat = d3d_fmt->dxfmt };
-        ID3D11Device_CheckFeatureSupport(p->dev, D3D11_FEATURE_FORMAT_SUPPORT2,
-                                         &sup2, sizeof(sup2));
 
         struct pl_fmt_t *fmt = pl_alloc_obj(gpu, fmt, struct d3d_fmt *);
         const struct d3d_format **fmtp = PL_PRIV(fmt);
@@ -231,7 +228,7 @@ void pl_d3d11_setup_formats(struct pl_gpu_t *gpu)
 
         for (int j = 0; j < PL_ARRAY_SIZE(support); j++) {
             if ((sup & support[j].sup) == support[j].sup &&
-                (sup2.OutFormatSupport2 & support[j].sup2) == support[j].sup2)
+                (sup2 & support[j].sup2) == support[j].sup2)
             {
                 fmt->caps |= support[j].caps;
             }
@@ -255,13 +252,11 @@ void pl_d3d11_setup_formats(struct pl_gpu_t *gpu)
 
         // PL_FMT_CAP_BLITTABLE implies support for stretching, flipping and
         // loose format conversion, which require a shader pass in D3D11
-        if (p->fl >= D3D_FEATURE_LEVEL_11_0) {
-            // On >=FL11_0, we use a compute pass, which supports 1D and 3D
-            // textures
+        if (blit_compute) {
+            // A compute pass supports 1D and 3D textures
             if (fmt->caps & PL_FMT_CAP_STORABLE)
                 fmt->caps |= PL_FMT_CAP_BLITTABLE;
         } else {
-            // On <FL11_0 we use a raster pass
             static const enum pl_fmt_caps req = PL_FMT_CAP_RENDERABLE |
                                                 PL_FMT_CAP_SAMPLEABLE;
             if ((fmt->caps & req) == req)
@@ -290,4 +285,33 @@ void pl_d3d11_setup_formats(struct pl_gpu_t *gpu)
 
     gpu->formats = formats.elem;
     gpu->num_formats = formats.num;
+}
+
+static bool format_support(pl_gpu gpu, const struct d3d_format *fmt,
+                           UINT *sup, UINT *sup2)
+{
+    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
+
+    // The Direct3D 11.0 debug layer will segfault if CheckFormatSupport is
+    // called on a format it doesn't know about
+    if (fmt->minor > p->minor)
+        return false;
+
+    HRESULT hr = ID3D11Device_CheckFormatSupport(p->dev, fmt->dxfmt, sup);
+    if (FAILED(hr))
+        return false;
+
+    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 data = { .InFormat = fmt->dxfmt };
+    ID3D11Device_CheckFeatureSupport(p->dev, D3D11_FEATURE_FORMAT_SUPPORT2,
+                                     &data, sizeof(data));
+    *sup2 = data.OutFormatSupport2;
+    return true;
+}
+
+void pl_d3d11_setup_formats(struct pl_gpu_t *gpu)
+{
+    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
+    // On >=FL11_0, we use a compute pass for blits. On <FL11_0 we use a
+    // raster pass
+    pl_dxgi_setup_formats(gpu, format_support, p->fl >= D3D_FEATURE_LEVEL_11_0);
 }
