@@ -162,6 +162,7 @@ components = configuration_data()
 ### Optional dependencies / components
 subdir('glsl')
 subdir('d3d11')
+subdir('dxgi')
 subdir('opengl')
 subdir('vulkan')
 
