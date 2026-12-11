@@ -20,8 +20,18 @@
 #include "common.h"
 #include "../dxgi/utils.h"
 
-// Flush debug messages from D3D11's info queue to libplacebo's log output.
+// Get the DXGI info queue and set it up for the debug layer described by
+// `params`. With `leak_check`, pl_dxgi_debug_uninit() reports live objects.
+void pl_dxgi_debug_init(struct dxgi_debug *dbg, pl_log log,
+                        const struct dxgi_debug_params *params, bool leak_check);
+void pl_dxgi_debug_uninit(struct dxgi_debug *dbg);
+
+// Flush debug messages from the info queue to libplacebo's log output.
 // Should be called regularly.
+void pl_dxgi_flush_message_queue(struct dxgi_debug *dbg, const char *header);
+
+extern const struct dxgi_debug_params pl_d3d11_debug_params;
+
 void pl_d3d11_flush_message_queue(struct d3d11_ctx *ctx, const char *header);
 
 // Some D3D11 functions can fail with a set of HRESULT codes which indicate the

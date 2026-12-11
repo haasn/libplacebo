@@ -387,8 +387,8 @@ static void probe_max_tex_dim(struct pl_gpu_t *gpu)
             .pIDList = deny_ids,
         },
     };
-    if (ctx->iqueue)
-        IDXGIInfoQueue_PushStorageFilter(ctx->iqueue, DXGI_DEBUG_D3D11, &filter);
+    if (ctx->dbg.iqueue)
+        IDXGIInfoQueue_PushStorageFilter(ctx->dbg.iqueue, DXGI_DEBUG_D3D11, &filter);
 #endif
 
     for (uint32_t dim = gpu->limits.max_tex_1d_dim * 2; dim <= hard_cap; dim *= 2) {
@@ -414,8 +414,8 @@ static void probe_max_tex_dim(struct pl_gpu_t *gpu)
     }
 
 #ifdef PL_HAVE_DXGI_DEBUG
-    if (ctx->iqueue)
-        IDXGIInfoQueue_PopStorageFilter(ctx->iqueue, DXGI_DEBUG_D3D11);
+    if (ctx->dbg.iqueue)
+        IDXGIInfoQueue_PopStorageFilter(ctx->dbg.iqueue, DXGI_DEBUG_D3D11);
 #endif
 }
 

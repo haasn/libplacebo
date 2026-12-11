@@ -25,9 +25,6 @@ const struct pl_d3d11_params pl_d3d11_default_params = { PL_D3D11_DEFAULTS };
 static INIT_ONCE d3d11_once = INIT_ONCE_STATIC_INIT;
 static PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice = NULL;
 static __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 = NULL;
-#ifdef PL_HAVE_DXGI_DEBUG
-static __typeof__(&DXGIGetDebugInterface) pDXGIGetDebugInterface = NULL;
-#endif
 
 static void d3d11_load(void)
 {
@@ -47,14 +44,6 @@ static void d3d11_load(void)
             pCreateDXGIFactory1 = (void *)
                 GetProcAddress(dxgi, "CreateDXGIFactory1");
         }
-
-#ifdef PL_HAVE_DXGI_DEBUG
-        HMODULE dxgi_debug = LoadLibraryW(L"dxgidebug.dll");
-        if (dxgi_debug) {
-            pDXGIGetDebugInterface = (void *)
-                GetProcAddress(dxgi_debug, "DXGIGetDebugInterface");
-        }
-#endif
     }
 
     InitOnceComplete(&d3d11_once, 0, NULL);
@@ -267,49 +256,6 @@ error:
     return dev;
 }
 
-static void init_debug_layer(struct d3d11_ctx *ctx, bool leak_check)
-{
-#ifdef PL_HAVE_DXGI_DEBUG
-    if (!pDXGIGetDebugInterface)
-        d3d11_load();
-
-    if (!pDXGIGetDebugInterface)
-        goto error;
-
-    D3D(pDXGIGetDebugInterface(&IID_IDXGIInfoQueue, (void **) &ctx->iqueue));
-
-    // Push empty filter to get everything
-    IDXGIInfoQueue_PushStorageFilter(ctx->iqueue, DXGI_DEBUG_ALL,
-                                     &(DXGI_INFO_QUEUE_FILTER){0});
-
-    // Filter some annoying D3D11 messages
-    DXGI_INFO_QUEUE_MESSAGE_ID deny_ids[] = {
-        // This false-positive error occurs every time we Draw() with a shader
-        // that samples from a texture format that only supports point sampling.
-        // Since we already use CheckFormatSupport to know which formats can be
-        // linearly sampled from, we shouldn't ever bind a non-point sampler to
-        // a format that doesn't support it.
-        D3D11_MESSAGE_ID_DEVICE_DRAW_RESOURCE_FORMAT_SAMPLE_UNSUPPORTED,
-    };
-    DXGI_INFO_QUEUE_FILTER filter = {
-        .DenyList = {
-            .NumIDs = PL_ARRAY_SIZE(deny_ids),
-            .pIDList = deny_ids,
-        },
-    };
-    IDXGIInfoQueue_PushStorageFilter(ctx->iqueue, DXGI_DEBUG_D3D11, &filter);
-
-    IDXGIInfoQueue_SetMessageCountLimit(ctx->iqueue, DXGI_DEBUG_D3D11, -1);
-    IDXGIInfoQueue_SetMessageCountLimit(ctx->iqueue, DXGI_DEBUG_DXGI, -1);
-
-    if (leak_check)
-        D3D(pDXGIGetDebugInterface(&IID_IDXGIDebug, (void **) &ctx->debug));
-
-error:
-    return;
-#endif
-}
-
 void pl_d3d11_destroy(pl_d3d11 *ptr)
 {
     pl_d3d11 d3d11 = *ptr;
@@ -322,19 +268,7 @@ void pl_d3d11_destroy(pl_d3d11 *ptr)
     SAFE_RELEASE(ctx->dev);
     SAFE_RELEASE(ctx->dxgi_dev);
 
-#ifdef PL_HAVE_DXGI_DEBUG
-    if (ctx->debug) {
-        // Report any leaked objects
-        pl_d3d11_flush_message_queue(ctx, "After destroy");
-        IDXGIDebug_ReportLiveObjects(ctx->debug, DXGI_DEBUG_ALL, DXGI_DEBUG_RLO_DETAIL);
-        pl_d3d11_flush_message_queue(ctx, "After leak check");
-        IDXGIDebug_ReportLiveObjects(ctx->debug, DXGI_DEBUG_ALL, DXGI_DEBUG_RLO_SUMMARY);
-        pl_d3d11_flush_message_queue(ctx, "After leak summary");
-    }
-
-    SAFE_RELEASE(ctx->debug);
-    SAFE_RELEASE(ctx->iqueue);
-#endif
+    pl_dxgi_debug_uninit(&ctx->dbg);
 
     pl_free_ptr((void **) ptr);
 }
@@ -367,7 +301,7 @@ pl_d3d11 pl_d3d11_create(pl_log log, const struct pl_d3d11_params *params)
     {
         // Do not report live object on pl_d3d11_destroy if device was created
         // externally, it makes no sense as there will be a lot of things alive.
-        init_debug_layer(ctx, !params->device);
+        pl_dxgi_debug_init(&ctx->dbg, log, &pl_d3d11_debug_params, !params->device);
     }
 
     D3D(ID3D11Device_QueryInterface(d3d11->device, &IID_IDXGIDevice1,
