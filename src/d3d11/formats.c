@@ -62,7 +62,7 @@
         },                                            \
     }
 
-const struct d3d_format pl_d3d11_formats[] = {
+const struct d3d_format pl_dxgi_formats[] = {
     REGFMT("r8",       R8,           UNORM, 1,  8),
     REGFMT("rg8",      R8G8,         UNORM, 2,  8),
     EMUFMT("rgb8",     R8G8B8A8,     UNORM, 4,  3, 8, 8),
@@ -147,8 +147,8 @@ static void pl_dxgi_setup_formats(struct pl_gpu_t *gpu,
 {
     PL_ARRAY(pl_fmt) formats = {0};
 
-    for (int i = 0; pl_d3d11_formats[i].dxfmt; i++) {
-        const struct d3d_format *d3d_fmt = &pl_d3d11_formats[i];
+    for (int i = 0; pl_dxgi_formats[i].dxfmt; i++) {
+        const struct d3d_format *d3d_fmt = &pl_dxgi_formats[i];
 
         UINT sup = 0, sup2 = 0;
         if (!get_support(gpu, d3d_fmt, &sup, &sup2))

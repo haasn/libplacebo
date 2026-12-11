@@ -25,7 +25,7 @@ struct d3d_format {
     struct pl_fmt_t fmt;
 };
 
-extern const struct d3d_format pl_d3d11_formats[];
+extern const struct d3d_format pl_dxgi_formats[];
 
 static inline DXGI_FORMAT fmt_to_dxgi(pl_fmt fmt)
 {
