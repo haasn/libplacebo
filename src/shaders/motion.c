@@ -347,6 +347,10 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Minimum resolution of the blurred quality map, in texels per sigma
 #define MOTION_QUALITY_TEXELS_PER_SIGMA 4
 
+// Global confidence thresholds to treat as scene changes.
+#define MOTION_SCENE_THRESHOLD_LO 0.15f
+#define MOTION_SCENE_THRESHOLD_HI 0.3f
+
 // The different seed candidates that the motion search will consider, in the
 // order of preference, see `MOTION_SEED_MARGIN`.
 enum motion_seed_kind {
@@ -2124,9 +2128,12 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
         atomicAdd(global_sums[tid], s_sums[tid]);                               \
                                                                                 \
     @if (blocks_out != NULL_IDENT) {                                            \
+        const float scene_lo = ${const float: MOTION_SCENE_THRESHOLD_LO};       \
+        const float scene_hi = ${const float: MOTION_SCENE_THRESHOLD_HI};       \
         float block_qf = in_fwd ? flow_fwd.z * flow_fwd.w : 0.0;                \
         float block_qb = in_bwd ? flow_bwd.z * flow_bwd.w : 0.0;                \
         vec2 block = vec2(max(block_qf, block_qb), inside ? 1.0 : 0.0);         \
+        block.x *= smoothstep(scene_lo, scene_hi, global_conf);                 \
         if (valid)                                                              \
             imageStore($blocks_out, flow_pos, vec4(block, 0.0, 0.0));           \
     @}
