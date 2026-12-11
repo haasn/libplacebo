@@ -5,6 +5,7 @@ if components.get('d3d11')
   add_project_arguments(['-DCOBJMACROS'], language: ['c', 'cpp'])
   sources += [
     'dxgi/debug.c',
+    'dxgi/formats.c',
     'dxgi/utils.c',
   ]
 endif

@@ -18,19 +18,6 @@
 #pragma once
 
 #include "common.h"
-
-struct d3d_format {
-    DXGI_FORMAT dxfmt;
-    int minor; // The D3D11 minor version number which supports this format
-    struct pl_fmt_t fmt;
-};
-
-extern const struct d3d_format pl_dxgi_formats[];
-
-static inline DXGI_FORMAT fmt_to_dxgi(pl_fmt fmt)
-{
-    const struct d3d_format **fmtp = PL_PRIV(fmt);
-    return (*fmtp)->dxfmt;
-}
+#include "../dxgi/formats.h"
 
 void pl_d3d11_setup_formats(struct pl_gpu_t *gpu);

@@ -42,12 +42,6 @@ struct d3d11_ctx {
     bool is_failed;
 };
 
-#ifndef D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE
-#define D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE (0x80)
-#endif
-#ifndef D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD
-#define D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD (0x40)
-#endif
 #ifndef PL_HAVE_DXGI_DEBUG_D3D11
 DEFINE_GUID(DXGI_DEBUG_D3D11, 0x4b99317b, 0xac39, 0x4aa6, 0xbb, 0xb, 0xba, 0xa0, 0x47, 0x84, 0x79, 0x8f);
 #endif
