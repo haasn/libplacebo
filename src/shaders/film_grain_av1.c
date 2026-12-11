@@ -889,8 +889,7 @@ bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
     });
 
     ident_t tex_scale = SH_FLOAT(scale.texture_scale);
-    GLSL("color = vec4("$") * texelFetch("$", ivec2(global_id), 0); \n",
-         tex_scale, tex);
+#pragma GLSL color = vec4($tex_scale) * texelFetch($tex, ivec2(global_id), 0);
 
     // If we need access to the external luma plane, load it now
     if (tex_is_cb || tex_is_cr) {
@@ -914,12 +913,10 @@ bool pl_shader_fg_av1(pl_shader sh, pl_shader_obj *grain_state,
                 },
             });
 
-            GLSL("pos = global_id * uvec2(%du, %du);                    \n"
-                 "averageLuma = texelFetch("$", ivec2(pos), 0)["$"];    \n"
-                 "averageLuma *= "$";                                   \n",
-                 1 << sub_x, 1 << sub_y,
-                 luma, SH_INT(params->luma_comp),
-                 tex_scale);
+#pragma GLSL                                                                               \
+            pos = global_id * uvec2(${const uint: 1 << sub_x}, ${const uint: 1 << sub_y}); \
+            averageLuma = texelFetch($luma, ivec2(pos), 0)[${int: params->luma_comp}];     \
+            averageLuma *= $tex_scale;
         }
     }
 
