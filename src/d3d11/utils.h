@@ -39,15 +39,17 @@ HRESULT pl_d3d11_check_device_removed(struct d3d11_ctx *ctx, HRESULT hr);
 // purposes.
 HRESULT pl_d3d11_after_error(struct d3d11_ctx *ctx, HRESULT hr);
 
-// Convenience macro for running DXGI/D3D11 functions and performing appropriate
-// actions on failure. Can also be used for any HRESULT-returning function.
-#define D3D(call)                                                         \
+// Convenience macro for checking HRESULT and handling errors with a custom
+// after_error function.
+#define CHECK_HR(ctx, after_error, call)                                  \
     do {                                                                  \
         HRESULT hr_ = (call);                                             \
         if (FAILED(hr_)) {                                                \
-            hr_ = pl_d3d11_after_error(ctx, hr_);                         \
+            hr_ = after_error(ctx, hr_);                                  \
             PL_ERR(ctx, "%s: %s (%s:%d)", #call, pl_hresult_to_str(hr_),  \
                    __FILE__, __LINE__);                                   \
             goto error;                                                   \
         }                                                                 \
     } while (0);
+
+#define D3D(call) CHECK_HR(ctx, pl_d3d11_after_error, call)
