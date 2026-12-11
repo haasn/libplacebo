@@ -24,7 +24,6 @@ const struct pl_d3d11_params pl_d3d11_default_params = { PL_D3D11_DEFAULTS };
 
 static INIT_ONCE d3d11_once = INIT_ONCE_STATIC_INIT;
 static PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice = NULL;
-static __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 = NULL;
 
 static void d3d11_load(void)
 {
@@ -37,12 +36,6 @@ static void d3d11_load(void)
         if (d3d11) {
             pD3D11CreateDevice = (void *)
                 GetProcAddress(d3d11, "D3D11CreateDevice");
-        }
-
-        HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
-        if (dxgi) {
-            pCreateDXGIFactory1 = (void *)
-                GetProcAddress(dxgi, "CreateDXGIFactory1");
         }
     }
 
@@ -85,52 +78,153 @@ static bool is_null_luid(LUID luid)
     return luid.LowPart == 0 && luid.HighPart == 0;
 }
 
-static IDXGIAdapter *get_adapter(pl_d3d11 d3d11, LUID adapter_luid)
+static INIT_ONCE dxgi_once = INIT_ONCE_STATIC_INIT;
+static __typeof__(&CreateDXGIFactory1) pCreateDXGIFactory1 = NULL;
+
+static IDXGIFactory1 *pl_dxgi_create_factory(pl_log log)
 {
-    struct d3d11_ctx *ctx = PL_PRIV(d3d11);
     IDXGIFactory1 *factory = NULL;
-    IDXGIAdapter1 *adapter1 = NULL;
-    IDXGIAdapter *adapter = NULL;
-    HRESULT hr;
+
+    BOOL bPending = FALSE;
+    InitOnceBeginInitialize(&dxgi_once, 0, &bPending, NULL);
+
+    if (bPending)
+    {
+        HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+        if (dxgi) {
+            pCreateDXGIFactory1 = (void *)
+                GetProcAddress(dxgi, "CreateDXGIFactory1");
+        }
+    }
+
+    InitOnceComplete(&dxgi_once, 0, NULL);
 
     if (!pCreateDXGIFactory1) {
-        PL_FATAL(ctx, "Failed to load dxgi.dll");
-        goto error;
+        pl_fatal(log, "Failed to load dxgi.dll");
+        return NULL;
     }
-    D3D(pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **) &factory));
+
+    HRESULT hr = pCreateDXGIFactory1(&IID_IDXGIFactory1, (void **) &factory);
+    if (FAILED(hr)) {
+        pl_fatal(log, "Failed to create DXGI factory: %s", pl_hresult_to_str(hr));
+        return NULL;
+    }
+
+    return factory;
+}
+
+static IDXGIAdapter1 *pl_dxgi_get_adapter(pl_log log, LUID adapter_luid)
+{
+    IDXGIAdapter1 *adapter = NULL;
+    HRESULT hr;
+
+    IDXGIFactory1 *factory = pl_dxgi_create_factory(log);
+    if (!factory)
+        return NULL;
 
     for (int i = 0;; i++) {
-        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter1);
+        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
         if (hr == DXGI_ERROR_NOT_FOUND)
             break;
         if (FAILED(hr)) {
-            PL_FATAL(ctx, "Failed to enumerate adapters");
+            pl_fatal(log, "Failed to enumerate adapters");
             goto error;
         }
 
         DXGI_ADAPTER_DESC1 desc;
-        D3D(IDXGIAdapter1_GetDesc1(adapter1, &desc));
-        if (desc.AdapterLuid.LowPart == adapter_luid.LowPart &&
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (SUCCEEDED(hr) &&
+            desc.AdapterLuid.LowPart == adapter_luid.LowPart &&
             desc.AdapterLuid.HighPart == adapter_luid.HighPart)
         {
             break;
         }
 
-        SAFE_RELEASE(adapter1);
+        SAFE_RELEASE(adapter);
     }
-    if (!adapter1) {
-        PL_FATAL(ctx, "Adapter with LUID %08lx%08lx not found",
+    if (!adapter) {
+        pl_fatal(log, "Adapter with LUID %08lx%08lx not found",
                  adapter_luid.HighPart, adapter_luid.LowPart);
-        goto error;
     }
-
-    D3D(IDXGIAdapter1_QueryInterface(adapter1, &IID_IDXGIAdapter,
-                                     (void **) &adapter));
 
 error:
     SAFE_RELEASE(factory);
-    SAFE_RELEASE(adapter1);
     return adapter;
+}
+
+// Log the properties of an adapter, with `api` naming the device that uses
+// it, and return in `software` whether it is a software adapter.
+static bool pl_dxgi_log_adapter(pl_log log, IDXGIAdapter1 *adapter,
+                                const char *api, bool *software)
+{
+    IDXGIAdapter2 *adapter2 = NULL;
+    char *dev_name = NULL;
+    UINT vendor_id, device_id, revision, subsys_id;
+    LUID adapter_luid;
+    UINT flags;
+
+    HRESULT hr = IDXGIAdapter1_QueryInterface(adapter, &IID_IDXGIAdapter2,
+                                              (void **) &adapter2);
+    if (SUCCEEDED(hr)) {
+        // DXGI 1.2 IDXGIAdapter2::GetDesc2 is preferred over the DXGI 1.1
+        // version because it reports the real adapter information when using
+        // feature level 9 hardware
+        DXGI_ADAPTER_DESC2 desc;
+        hr = IDXGIAdapter2_GetDesc2(adapter2, &desc);
+        SAFE_RELEASE(adapter2);
+        if (FAILED(hr))
+            goto error;
+
+        dev_name = pl_to_utf8(NULL, desc.Description);
+        vendor_id = desc.VendorId;
+        device_id = desc.DeviceId;
+        revision = desc.Revision;
+        subsys_id = desc.SubSysId;
+        adapter_luid = desc.AdapterLuid;
+        flags = desc.Flags;
+    } else {
+        DXGI_ADAPTER_DESC1 desc;
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (FAILED(hr))
+            goto error;
+
+        dev_name = pl_to_utf8(NULL, desc.Description);
+        vendor_id = desc.VendorId;
+        device_id = desc.DeviceId;
+        revision = desc.Revision;
+        subsys_id = desc.SubSysId;
+        adapter_luid = desc.AdapterLuid;
+        flags = desc.Flags;
+    }
+
+    pl_info(log, "%s device properties:", api);
+    pl_info(log, "    Device Name: %s", dev_name);
+    pl_info(log, "    Device ID: %04x:%04x (rev %02x)",
+            vendor_id, device_id, revision);
+    pl_info(log, "    Subsystem ID: %04x:%04x",
+            LOWORD(subsys_id), HIWORD(subsys_id));
+    pl_info(log, "    LUID: %08lx%08lx",
+            adapter_luid.HighPart, adapter_luid.LowPart);
+    pl_free(dev_name);
+
+    LARGE_INTEGER version;
+    hr = IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &version);
+    if (SUCCEEDED(hr)) {
+        pl_info(log, "    Driver version: %u.%u.%u.%u",
+                HIWORD(version.HighPart), LOWORD(version.HighPart),
+                HIWORD(version.LowPart), LOWORD(version.LowPart));
+    }
+
+    // If the primary display adapter is a software adapter, the
+    // DXGI_ADAPTER_FLAG_SOFTWARE flag won't be set, but the device IDs should
+    // still match the Microsoft Basic Render Driver
+    *software = (flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                (vendor_id == 0x1414 && device_id == 0x8c);
+    return true;
+
+error:
+    pl_err(log, "Failed to get the adapter description: %s", pl_hresult_to_str(hr));
+    return false;
 }
 
 static bool has_sdk_layers(void)
@@ -165,7 +259,7 @@ static ID3D11Device *create_device(struct pl_d3d11_t *d3d11,
     if (params->adapter) {
         adapter = params->adapter;
     } else if (!is_null_luid(params->adapter_luid)) {
-        adapter = get_adapter(d3d11, params->adapter_luid);
+        adapter = (IDXGIAdapter *) pl_dxgi_get_adapter(ctx->log, params->adapter_luid);
         release_adapter = true;
     }
 
@@ -324,65 +418,12 @@ pl_d3d11 pl_d3d11_create(pl_log log, const struct pl_d3d11_params *params)
     PL_INFO(ctx, "Using Direct3D 11 feature level %u_%u",
             ((unsigned) fl) >> 12, (((unsigned) fl) >> 8) & 0xf);
 
-    char *dev_name = NULL;
-    UINT vendor_id, device_id, revision, subsys_id;
-    LUID adapter_luid;
-    UINT flags;
-
-    if (adapter2) {
-        // DXGI 1.2 IDXGIAdapter2::GetDesc2 is preferred over the DXGI 1.1
-        // version because it reports the real adapter information when using
-        // feature level 9 hardware
-        DXGI_ADAPTER_DESC2 desc;
-        D3D(IDXGIAdapter2_GetDesc2(adapter2, &desc));
-
-        dev_name = pl_to_utf8(NULL, desc.Description);
-        vendor_id = desc.VendorId;
-        device_id = desc.DeviceId;
-        revision = desc.Revision;
-        subsys_id = desc.SubSysId;
-        adapter_luid = desc.AdapterLuid;
-        flags = desc.Flags;
-    } else {
-        DXGI_ADAPTER_DESC1 desc;
-        D3D(IDXGIAdapter1_GetDesc1(adapter, &desc));
-
-        dev_name = pl_to_utf8(NULL, desc.Description);
-        vendor_id = desc.VendorId;
-        device_id = desc.DeviceId;
-        revision = desc.Revision;
-        subsys_id = desc.SubSysId;
-        adapter_luid = desc.AdapterLuid;
-        flags = desc.Flags;
-    }
-
-    PL_INFO(ctx, "Direct3D 11 device properties:");
-    PL_INFO(ctx, "    Device Name: %s", dev_name);
-    PL_INFO(ctx, "    Device ID: %04x:%04x (rev %02x)",
-            vendor_id, device_id, revision);
-    PL_INFO(ctx, "    Subsystem ID: %04x:%04x",
-            LOWORD(subsys_id), HIWORD(subsys_id));
-    PL_INFO(ctx, "    LUID: %08lx%08lx",
-            adapter_luid.HighPart, adapter_luid.LowPart);
-    pl_free(dev_name);
-
-    LARGE_INTEGER version;
-    hr = IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &version);
-    if (SUCCEEDED(hr)) {
-        PL_INFO(ctx, "    Driver version: %u.%u.%u.%u",
-                HIWORD(version.HighPart), LOWORD(version.HighPart),
-                HIWORD(version.LowPart), LOWORD(version.LowPart));
-    }
-
     // Note: DXGI_ADAPTER_FLAG_SOFTWARE doesn't exist before Windows 8, but we
     // also set d3d11->software in create_device if we pick WARP ourselves
-    if (flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-        d3d11->software = true;
-
-    // If the primary display adapter is a software adapter, the
-    // DXGI_ADAPTER_FLAG_SOFTWARE flag won't be set, but the device IDs should
-    // still match the Microsoft Basic Render Driver
-    if (vendor_id == 0x1414 && device_id == 0x8c)
+    bool software;
+    if (!pl_dxgi_log_adapter(log, adapter, "Direct3D 11", &software))
+        goto error;
+    if (software)
         d3d11->software = true;
 
     if (d3d11->software) {
