@@ -2633,61 +2633,59 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
     }
 
-    if (1) {
-        if (!global_buf_create(gpu, &obj->scratch.sums,
-                               MOTION_GLOBAL_SUMS * sizeof(int32_t)))
+    if (!global_buf_create(gpu, &obj->scratch.sums,
+                           MOTION_GLOBAL_SUMS * sizeof(int32_t)))
+        goto error;
+
+    if (!global_buf_create(gpu, &obj->global_flow,
+                           sizeof(struct global_buf_data)))
+        goto error;
+
+    // From the blocks, even if the field is refined
+    pl_tex flow = coarse[FWD];
+    const int flow_w = flow->params.w;
+    const int flow_h = flow->params.h;
+
+    pl_tex quality = NULL;
+    if (params->quality_radius < 1.0f) {
+        /* At radius 1.0, we just use the global quality directly */
+        quality = field_create(gpu, obj, flow_w, flow_h, PL_FMT_FLOAT, 2, 16);
+        if (!quality)
+            goto error;
+        obj->quality = quality;
+    }
+
+    ADD_STAGE(obj, &flow, motion_global_sum_pass,
+        .other      = coarse[BWD],
+        .level      = weights_level,
+        .weights    = { weights[FWD], weights[BWD] },
+    );
+    ADD_STAGE(obj, &flow, motion_global_solve_pass);
+    ADD_STAGE(obj, &flow, motion_global_sum_pass,
+        .other      = coarse[BWD],
+        .level      = weights_level,
+        .weights    = { weights[FWD], weights[BWD] },
+        .blocks_out = quality,
+        .is_refit   = true,
+    );
+    ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
+
+    // Quality blur pass, only if needed (radius == 0.0 implies no blur)
+    if (quality && params->quality_radius > 0.0f) {
+        // The blurred map is smooth, so it can be stored at a lower resolution
+        const int scale = quality_scale(obj);
+        const int out_w = PL_DIV_UP(flow_w, scale);
+        const int out_h = PL_DIV_UP(flow_h, scale);
+        pl_tex tmp = field_create(gpu, obj, out_w, flow_h, PL_FMT_FLOAT, 2, 16);
+        if (!tmp)
             goto error;
 
-        if (!global_buf_create(gpu, &obj->global_flow,
-                               sizeof(struct global_buf_data)))
+        obj->quality = field_create(gpu, obj, out_w, out_h, PL_FMT_FLOAT, 2, 16);
+        if (!obj->quality)
             goto error;
 
-        // From the blocks, even if the field is refined
-        pl_tex flow = coarse[FWD];
-        const int flow_w = flow->params.w;
-        const int flow_h = flow->params.h;
-
-        pl_tex quality = NULL;
-        if (params->quality_radius < 1.0f) {
-            /* At radius 1.0, we just use the global quality directly */
-            quality = field_create(gpu, obj, flow_w, flow_h, PL_FMT_FLOAT, 2, 16);
-            if (!quality)
-                goto error;
-            obj->quality = quality;
-        }
-
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,
-            .other      = coarse[BWD],
-            .level      = weights_level,
-            .weights    = { weights[FWD], weights[BWD] },
-        );
-        ADD_STAGE(obj, &flow, motion_global_solve_pass);
-        ADD_STAGE(obj, &flow, motion_global_sum_pass,
-            .other      = coarse[BWD],
-            .level      = weights_level,
-            .weights    = { weights[FWD], weights[BWD] },
-            .blocks_out = quality,
-            .is_refit   = true,
-        );
-        ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
-
-        // Quality blur pass, only if needed (radius == 0.0 implies no blur)
-        if (quality && params->quality_radius > 0.0f) {
-            // The blurred map is smooth, so it can be stored at a lower resolution
-            const int scale = quality_scale(obj);
-            const int out_w = PL_DIV_UP(flow_w, scale);
-            const int out_h = PL_DIV_UP(flow_h, scale);
-            pl_tex tmp = field_create(gpu, obj, out_w, flow_h, PL_FMT_FLOAT, 2, 16);
-            if (!tmp)
-                goto error;
-
-            obj->quality = field_create(gpu, obj, out_w, out_h, PL_FMT_FLOAT, 2, 16);
-            if (!obj->quality)
-                goto error;
-
-            ADD_STAGE(obj, &quality, motion_quality_blur, 0, tmp);
-            ADD_STAGE(obj, &quality, motion_quality_blur, 1, obj->quality);
-        }
+        ADD_STAGE(obj, &quality, motion_quality_blur, 0, tmp);
+        ADD_STAGE(obj, &quality, motion_quality_blur, 1, obj->quality);
     }
 
     return true;
