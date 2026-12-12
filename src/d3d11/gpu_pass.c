@@ -302,16 +302,12 @@ static bool alloc_hlsl_reg_bindings(pl_gpu gpu, pl_pass pass,
             // UAV registers are shared between the vertex and fragment shaders
             // in a raster pass, so check if the UAV for this resource has
             // already been allocated
-            bool uav_bound = false;
-            for (int j = 0; j < pass_p->uavs.num; j++) {
-                if (pass_p->uavs.elem[j] == binding) {
-                    uav_bound = true;
-                    break;
-                }
-            }
+            int slot = 0;
+            while (slot < pass_p->uavs.num && pass_p->uavs.elem[slot] != binding)
+                slot++;
 
-            if (!uav_bound) {
-                hlslbind.uav.register_binding = pass_p->uavs.num + uav_offset;
+            hlslbind.uav.register_binding = slot + uav_offset;
+            if (slot == pass_p->uavs.num) {
                 PL_ARRAY_APPEND(pass, pass_p->uavs, binding);
                 if (pass_p->uavs.num > max_uavs) {
                     PL_ERR(gpu, "Too many UAVs in shader");
