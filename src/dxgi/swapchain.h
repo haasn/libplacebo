@@ -51,6 +51,9 @@ struct dxgi_swapchain {
 
     // Currently requested or applied swap chain configuration.
     struct dxgi_csp_mapping csp_map;
+
+    // The fullscreen state that the buffers were last resized for
+    BOOL fullscreen;
 };
 
 struct dxgi_swapchain_params {

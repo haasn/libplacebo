@@ -44,8 +44,13 @@ bool pl_dxgi_sw_resize(pl_swapchain sw, int *width, int *height)
                 pl_get_dxgi_format_name(p->csp_map.fmt));
     }
 
+    // The buffers have to be resized after a change of the fullscreen state,
+    // DXGI does not present them otherwise
+    BOOL fullscreen = FALSE;
+    IDXGISwapChain_GetFullscreenState(p->swapchain, &fullscreen, NULL);
+
     if (w != desc.BufferDesc.Width || h != desc.BufferDesc.Height ||
-        format_changed)
+        format_changed || fullscreen != p->fullscreen)
     {
         if (p->backbuffer) {
             PL_ERR(sw, "Tried resizing the swapchain while a frame was in "
@@ -62,6 +67,7 @@ bool pl_dxgi_sw_resize(pl_swapchain sw, int *width, int *height)
             PL_ERR(sw, "Reconfiguring the swapchain failed with error: %s", pl_hresult_to_str(hr));
             return false;
         }
+        p->fullscreen = fullscreen;
     }
 
     *width = w;
