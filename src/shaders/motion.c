@@ -83,11 +83,6 @@ struct stage {
 
     // Only for the inpainting, see `motion_inpaint`
     pl_tex_pyramid pyramid; // best vectors of the blocks of each level
-
-    // Only for the global motion fit, see `motion_global_sum_pass`
-    bool is_refit; // fits only the blocks that agree with the first fit
-    pl_tex weights[NUM_DIRS]; // fields of `level` the blocks are weighted by
-    pl_tex blocks_out; // also store the raw block quality here
 };
 
 // Persistent state and scratch space behind a PL_SHADER_OBJ_MOTION shader object.
@@ -112,9 +107,6 @@ struct sh_motion_obj {
         pl_tex output;         // final flow field, see `pl_motion_get_flow`
     } dir[NUM_DIRS];
 
-    // Global motion model of the frame pair, or NULL
-    pl_buf global_flow;
-
     // The (blurred) quality map and global confidence
     pl_tex quality; // If NULL, fall back to `confidence`
     pl_buf confidence;
@@ -124,11 +116,6 @@ struct sh_motion_obj {
 
     // Temporary textures used for intermediate results for this frame pair
     PL_ARRAY(pl_tex_pyramid) textures;
-
-    // --- Temporary buffers used only within a motion estimation call
-    struct {
-        pl_buf sums;          // Sums of the global motion fit
-    } scratch;
 
     // --- Other cached / persistent GPU objects
 
@@ -332,23 +319,13 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 // Skip candidate vectors that are within this distance of the main vector
 #define MOTION_GATHER_DUPLICATE_PX 0.125f
 
-// Number of sums of the global motion fit, see `global_sums_var`
-#define MOTION_GLOBAL_SUMS 14
-
-// Fixed point scale of the sums of the global motion fit. Integer atomics keep
+// Fixed point scale of the sums of the global confidence. Integer atomics keep
 // the sums independent of the order of the blocks.
 #define MOTION_GLOBAL_SCALE (1 << 28)
 
-// Side length of the work groups of `motion_global_sum_pass`
-#define MOTION_GLOBAL_WORKGROUP_DIM 16
-
-// Distance, in flow pixels, from the first fit of the global motion beyond
-// which the refit leaves out a block, as moving independently of the camera.
-#define MOTION_GLOBAL_INLIER_DIST 4.0f
-
-// Pyramid level to take the quality from, for the global motion fit. Larger
-// blocks are less affected by local mismatch, but too large ones lock onto
-// repeating patterns too easily.
+// Pyramid level to take the global confidence from. Larger blocks are less
+// affected by local mismatch, but too large ones lock onto repeating patterns
+// too easily.
 #define MOTION_GLOBAL_WEIGHT_LEVEL 2
 
 // Minimum resolution of the blurred quality map, in texels per sigma
@@ -577,8 +554,6 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
         pl_pyramid_destroy(gpu, &obj->textures.elem[i]);
     pl_free(obj->textures.elem);
     pl_free(obj->stages.elem);
-    pl_buf_destroy(gpu, &obj->global_flow);
-    pl_buf_destroy(gpu, &obj->scratch.sums);
     pl_buf_destroy(gpu, &obj->confidence);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
@@ -654,34 +629,6 @@ ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
     // clang-format on
     return fn;
 }
-
-struct global_buf_data {
-    float global_mat[2][2];
-    float global_off[2];
-    float global_conf;
-};
-
-#define GLOBAL_BUF_NUM_VARS 3
-static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
-#define VAR(field, dim, cols) {                                                 \
-    .var = {                                                                    \
-        .name  = #field,                                                        \
-        .type  = PL_VAR_FLOAT,                                                  \
-        .dim_v = dim,                                                           \
-        .dim_m = cols,                                                          \
-        .dim_a = 1,                                                             \
-    },                                                                          \
-    .layout = {                                                                 \
-        .offset = offsetof(struct global_buf_data, field),                      \
-        .size   = sizeof(((struct global_buf_data *) NULL)->field),             \
-        .stride = dim * sizeof(float),                                          \
-    },                                                                          \
-}
-    VAR(global_mat,  2, 2),
-    VAR(global_off,  2, 1),
-    VAR(global_conf, 1, 1),
-#undef VAR
-};
 
 static const struct pl_buffer_var confidence_var = {
     .var = {
@@ -1968,234 +1915,6 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ));
 }
 
-static const struct pl_buffer_var global_sums_var = {
-    .var = {
-        .name  = "global_sums",
-        .type  = PL_VAR_SINT,
-        .dim_v = 1,
-        .dim_m = 1,
-        .dim_a = MOTION_GLOBAL_SUMS,
-    },
-    .layout = {
-        .offset = 0,
-        .size   = MOTION_GLOBAL_SUMS * sizeof(int32_t),
-        .stride = sizeof(int32_t),
-    },
-};
-
-// Reusable helper to create global motion and scratch buffers.
-static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size)
-{
-    // .initial_data doesn't care if it is larger than .size
-    static const uint32_t zero[16] = { 0 };
-    pl_assert(size <= sizeof(zero));
-    *buf = pl_buf_create(
-        gpu, pl_buf_params(.size = size, .storable = true,
-                           .memory_type = PL_BUF_MEM_DEVICE,
-                           .initial_data = zero, .debug_tag = PL_DEBUG_TAG, ));
-
-    if (!*buf) {
-        PL_ERR(gpu,
-               "pl_motion_estimate: failed creating %zu byte global "
-               "motion buffer!",
-               size);
-        return false;
-    }
-
-    return true;
-}
-
-// Adds the blocks of `s->input` to the sums of the global motion fit, weighted
-// by their quality. Positions and vectors are relative to the center of the
-// frame, in units of half its longer side, which keeps the sums well
-// conditioned.
-static bool motion_global_sum_pass(pl_dispatch dispatch,
-                                   struct sh_motion_obj *obj,
-                                   const struct stage *s)
-{
-    const int grid_w = s->input->params.w, grid_h = s->input->params.h;
-    const int dim = MOTION_GLOBAL_WORKGROUP_DIM;
-    const int w = obj->frame_w, h = obj->frame_h;
-    const float norm = 2.0f / PL_MAX(w, h);
-    // The sums are means, so that they cannot overflow
-    const float scale = (float) MOTION_GLOBAL_SCALE / (2 * grid_w * grid_h);
-
-    pl_shader sh = pass_begin(dispatch, dim, dim,
-                              MOTION_GLOBAL_SUMS * sizeof(int32_t),
-                              "global motion sums (%dx%d blocks)", grid_w,
-                              grid_h);
-    if (!sh)
-        return false;
-
-    const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
-    const bool is_refit = s->is_refit;
-    const int num_sums = MOTION_GLOBAL_SUMS - is_refit * 2; // no confidence
-    ident_t flow_in = bind_tex(sh, "flow_in", s->input);
-    ident_t other   = bind_tex(sh, "other", s->other);
-    // At L0, the weights are the fields themselves, which can only be bound once
-    ident_t wfwd = s->level ? bind_tex(sh, "weights_fwd", s->weights[FWD]) : flow_in;
-    ident_t wbwd = s->level ? bind_tex(sh, "weights_bwd", s->weights[BWD]) : other;
-    bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
-             &global_sums_var, 1);
-    if (is_refit) {
-        bind_buf(sh, "global_motion_in", obj->global_flow,
-                 PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
-    }
-
-    // clang-format off
-#pragma GLSLH /* motion_global_sum_pass */                                      \
-    const int num_sums = ${const int: num_sums};                                \
-    shared int s_sums[num_sums];
-
-#pragma GLSL /* motion_global_sum_pass */                                       \
-    int tid = int(gl_LocalInvocationIndex);                                     \
-    if (tid < num_sums)                                                         \
-        s_sums[tid] = 0;                                                        \
-    barrier();                                                                  \
-                                                                                \
-    ivec2 grid_size = ${texSize: flow_in};                                      \
-    ivec2 flow_pos  = ivec2(gl_GlobalInvocationID.xy);                          \
-    vec2 size       = vec2(${dynamic int: w}, ${dynamic int: h});               \
-    ivec2 fetch_pos = min(flow_pos, grid_size - ivec2(1));                      \
-    vec4 flow_fwd = texelFetch($flow_in, fetch_pos, 0);                         \
-    vec4 flow_bwd = texelFetch($other,   fetch_pos, 0);                         \
-    flow_bwd.xy = -flow_bwd.xy;                                                 \
-    bool valid = all(lessThan(flow_pos, grid_size));                            \
-    /* The quality of the vectors, taken from the coarser parents */            \
-    ivec2 weights_size = ${texSize: wfwd};                                      \
-    ivec2 weights_pos = min(fetch_pos >> ${dynamic int: s->level},              \
-                            weights_size - ivec2(1));                           \
-    vec4 weight_fwd = texelFetch($wfwd, weights_pos, 0);                        \
-    vec4 weight_bwd = texelFetch($wbwd, weights_pos, 0);                        \
-    float qf = weight_fwd.z * weight_fwd.w;                                     \
-    float qb = weight_bwd.z * weight_bwd.w;                                     \
-    float wf = valid ? qf : 0.0;                                                \
-    float wb = valid ? qb : 0.0;                                                \
-    const int bs = ${const int: obj->params.block_size_coarse};                 \
-    float scale = ${dynamic float: scale};                                      \
-    float norm  = ${dynamic float: norm};                                       \
-    vec2 lo = vec2(flow_pos * bs);                                              \
-    vec2 hi = min(lo + vec2(bs), size);                                         \
-    vec2 center = 0.5 * (lo + hi) - 0.5 * size;                                 \
-    @if (is_refit) {                                                            \
-        vec2 pos = center / (0.5 * size);                                       \
-        vec2 fit = global_mat * pos + global_off;                               \
-        const float dist = ${const float: MOTION_GLOBAL_INLIER_DIST};           \
-        if (distance(flow_fwd.xy, fit) > dist)                                  \
-            wf = 0.0;                                                           \
-        if (distance(flow_bwd.xy, fit) > dist)                                  \
-            wb = 0.0;                                                           \
-    @}                                                                          \
-    vec2 p = center * norm;                                                     \
-    vec2 mv = (wf * flow_fwd.xy + wb * flow_bwd.xy) * norm;                     \
-    float w = wf + wb;                                                          \
-                                                                                \
-    /* Content occluded in one direction is still seen by the other one */      \
-    vec2 to   = 0.5 * (lo + hi) + flow_fwd.xy;                                  \
-    vec2 from = 0.5 * (lo + hi) - flow_bwd.xy;                                  \
-    bool in_fwd = valid && all(greaterThanEqual(to, vec2(0.0))) &&              \
-                  all(lessThan(to, size));                                      \
-    bool in_bwd = valid && all(greaterThanEqual(from, vec2(0.0))) &&            \
-                  all(lessThan(from, size));                                    \
-    float quality = max(in_fwd ? qf : 0.0, in_bwd ? qb : 0.0);                  \
-    bool inside = in_fwd || in_bwd;                                             \
-                                                                                \
-    /* Every thread adds to every sum, for the subgroup operations */           \
-    float sums[] = float[](                                                     \
-        w,             w * p.x,        w * p.y,                                 \
-        w * p.x * p.x, w * p.x * p.y,  w * p.y * p.y,                           \
-        mv.x,          p.x * mv.x,     p.y * mv.x,                              \
-        mv.y,          p.x * mv.y,     p.y * mv.y,                              \
-        quality,       inside ? 1.0 : 0.0);                                     \
-    for (int i = 0; i < num_sums; i++) {                                        \
-        @if (has_subgroups) {                                                   \
-            /* One thread per sum adds the total of the subgroup */             \
-            float sum = subgroupAdd(sums[i]);                                   \
-            if (uint(i) % gl_SubgroupSize == gl_SubgroupInvocationID)           \
-                atomicAdd(s_sums[i], int(round(sum * scale)));                  \
-        @} else {                                                               \
-            atomicAdd(s_sums[i], int(round(sums[i] * scale)));                  \
-        @}                                                                      \
-    }                                                                           \
-    barrier();                                                                  \
-                                                                                \
-    if (tid < num_sums && s_sums[tid] != 0)                                     \
-        atomicAdd(global_sums[tid], s_sums[tid]);
-    // clang-format on
-
-    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
-        .shader = &sh,
-        .width  = grid_w,
-        .height = grid_h,
-    ));
-}
-
-// Solves the sums for the affine model of the global motion, and clears them
-// for the next fit. Without any blocks to fit, the model is zero motion. The
-// confidence is the mean quality of the blocks that stay in the frame, which
-// is low where the frames have little in common, as at scene changes.
-static bool motion_global_solve_pass(pl_dispatch dispatch,
-                                     struct sh_motion_obj *obj,
-                                     const struct stage *s)
-{
-    const bool is_refit = s->is_refit;
-    const int w = obj->frame_w, h = obj->frame_h;
-
-    pl_shader sh = pass_begin(dispatch, 1, 1, 0, "global motion solve");
-    if (!sh)
-        return false;
-
-    bind_buf(sh, "global_sums_buf", obj->scratch.sums, PL_DESC_ACCESS_READWRITE,
-             &global_sums_var, 1);
-    bind_buf(sh, "global_motion_out", obj->global_flow,
-             PL_DESC_ACCESS_WRITEONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
-
-    // clang-format off
-#pragma GLSL /* motion_global_solve_pass */                                     \
-    const int num_sums = ${const int: MOTION_GLOBAL_SUMS};                      \
-    const float scale = ${const float: MOTION_GLOBAL_SCALE};                    \
-    float s[num_sums];                                                          \
-    /* atomicExchange() is a workaround, FXC reorders a plain load and store */ \
-    for (int i = 0; i < num_sums; i++)                                          \
-        s[i] = float(atomicExchange(global_sums[i], 0)) / scale;                \
-                                                                                \
-    /* The normal matrix, which both components share. The ridge (Tikhonov   */ \
-    /* regularization) keeps the slopes near zero where the blocks do not    */ \
-    /* span the frame.                                                       */ \
-    float ridge = 1e-4 * s[0];                                                  \
-    float a00 = s[0],         a01 = s[1], a02 = s[2];                           \
-    float a11 = s[3] + ridge, a12 = s[4], a22 = s[5] + ridge;                   \
-    mat3 adj = mat3(a11 * a22 - a12 * a12,                                      \
-                    a02 * a12 - a01 * a22,                                      \
-                    a01 * a12 - a02 * a11,                                      \
-                    a02 * a12 - a01 * a22,                                      \
-                    a00 * a22 - a02 * a02,                                      \
-                    a01 * a02 - a00 * a12,                                      \
-                    a01 * a12 - a02 * a11,                                      \
-                    a01 * a02 - a00 * a12,                                      \
-                    a00 * a11 - a01 * a01);                                     \
-    float det = a00 * adj[0][0] + a01 * adj[0][1] + a02 * adj[0][2];            \
-    vec3 cx = vec3(0.0), cy = vec3(0.0);                                        \
-    if (s[0] > 1e-6 && det > 0.0) {                                             \
-        cx = adj * vec3(s[6], s[7], s[8]) / det;                                \
-        cy = adj * vec3(s[9], s[10], s[11]) / det;                              \
-    }                                                                           \
-                                                                                \
-    /* From the units of the fit to normalized positions and pixels */          \
-    vec2 half_size = 0.5 * vec2(${dynamic int: w}, ${dynamic int: h});          \
-    global_mat = mat2(cx.y * half_size.x, cy.y * half_size.x,                   \
-                      cx.z * half_size.y, cy.z * half_size.y);                  \
-    global_off = vec2(cx.x, cy.x) * max(half_size.x, half_size.y);              \
-    @if (!is_refit)                                                             \
-        global_conf = s[13] > 0.0 ? s[12] / s[13] : 0.0;
-    // clang-format on
-
-    return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
-        .shader        = &sh,
-        .dispatch_size = { 1, 1, 1 },
-    ));
-}
-
 // Standard deviation of the quality blur, in blocks
 static float quality_sigma(const struct sh_motion_obj *obj)
 {
@@ -2689,7 +2408,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!motion_setup_search(gpu, obj, w, h, levels, field, weights_level, weights))
         goto error;
 
-    const pl_tex coarse[NUM_DIRS] = { field[FWD], field[BWD] };
     if (!motion_setup_refine(gpu, obj, w, h, field))
         goto error;
 
@@ -2721,42 +2439,15 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
     }
 
-    if (!global_buf_create(gpu, &obj->scratch.sums,
-                           MOTION_GLOBAL_SUMS * sizeof(int32_t)))
-        goto error;
-
-    if (!global_buf_create(gpu, &obj->global_flow,
-                           sizeof(struct global_buf_data)))
-        goto error;
-
-    // From the blocks, even if the field is refined
-    pl_tex flow = coarse[FWD];
-    const int flow_w = flow->params.w;
-    const int flow_h = flow->params.h;
-
-    pl_tex quality = obj->quality;
-
-    ADD_STAGE(obj, &flow, motion_global_sum_pass,
-        .other      = coarse[BWD],
-        .level      = weights_level,
-        .weights    = { weights[FWD], weights[BWD] },
-    );
-    ADD_STAGE(obj, &flow, motion_global_solve_pass);
-    ADD_STAGE(obj, &flow, motion_global_sum_pass,
-        .other      = coarse[BWD],
-        .level      = weights_level,
-        .weights    = { weights[FWD], weights[BWD] },
-        .is_refit   = true,
-    );
-    ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
-
     // Quality blur pass, only if needed (radius == 0.0 implies no blur)
+    pl_tex quality = obj->quality;
     if (quality && params->quality_radius > 0.0f) {
         // The blurred map is smooth, so it can be stored at a lower resolution
         const int scale = quality_scale(obj);
-        const int out_w = PL_DIV_UP(flow_w, scale);
-        const int out_h = PL_DIV_UP(flow_h, scale);
-        pl_tex tmp = field_create(gpu, obj, out_w, flow_h, PL_FMT_FLOAT, 2, 16);
+        const int out_w = PL_DIV_UP(quality->params.w, scale);
+        const int out_h = PL_DIV_UP(quality->params.h, scale);
+        const int inter_h = quality->params.h;
+        pl_tex tmp = field_create(gpu, obj, out_w, inter_h, PL_FMT_FLOAT, 2, 16);
         if (!tmp)
             goto error;
 
