@@ -224,8 +224,6 @@ static bool alloc_hlsl_reg_bindings(pl_gpu gpu, pl_pass pass,
         if (descriptor_set != 0)
             continue;
 
-        pass_p->max_binding = PL_MAX(pass_p->max_binding, binding);
-
         spvc_hlsl_resource_binding hlslbind;
         spvc_hlsl_resource_binding_init(&hlslbind);
         hlslbind.stage = stage_to_spv(stage);
@@ -837,6 +835,11 @@ const struct pl_pass_t *pl_d3d11_pass_create(pl_gpu gpu,
         .max_binding = -1,
     };
 
+    for (int i = 0; i < params->num_descriptors; i++) {
+        pass_p->max_binding = PL_MAX(pass_p->max_binding,
+                                     params->descriptors[i].binding);
+    }
+
     if (params->type == PL_PASS_COMPUTE) {
         if (!pass_create_compute(gpu, pass, params))
             goto error;
@@ -856,16 +859,6 @@ const struct pl_pass_t *pl_d3d11_pass_create(pl_gpu gpu,
         PL_MAX(pass_p->main.samplers.num, pass_p->vertex.samplers.num),
         sizeof(*pass_p->sampler_arr));
     pass_p->uav_arr = pl_calloc(pass, pass_p->uavs.num, sizeof(*pass_p->uav_arr));
-
-    // Find the highest binding number used in `params->descriptors` if we
-    // haven't found it already. (If the shader was compiled fresh rather than
-    // loaded from cache, `pass_p->max_binding` should already be set.)
-    if (pass_p->max_binding == -1) {
-        for (int i = 0; i < params->num_descriptors; i++) {
-            pass_p->max_binding = PL_MAX(pass_p->max_binding,
-                                         params->descriptors[i].binding);
-        }
-    }
 
     // Build a mapping from binding numbers to descriptor array indexes
     int *binding_map = pl_calloc_ptr(pass, pass_p->max_binding + 1, binding_map);
