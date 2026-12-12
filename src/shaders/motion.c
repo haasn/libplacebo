@@ -96,9 +96,8 @@ struct sh_motion_obj {
     uint64_t sig_prev, sig_next;
     int frame_w, frame_h;
 
-    // Directions and features the state is set up for
+    // Directions the state is set up for
     enum pl_motion_direction direction;
-    enum pl_motion_feature features;
 
     // Whether `dir` was successfully computed for the previous frame pair
     bool valid;
@@ -651,16 +650,6 @@ ident_t sh_motion_flow(pl_shader sh, pl_shader_obj state,
     return fn;
 }
 
-pl_buf pl_motion_get_global_buf(pl_shader_obj state)
-{
-    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
-                                              struct sh_motion_obj);
-    if (!obj || !(obj->features & PL_MOTION_GLOBAL) || !obj->valid)
-        return NULL;
-
-    return obj->global_flow;
-}
-
 struct global_buf_data {
     float global_mat[2][2];
     float global_off[2];
@@ -693,7 +682,9 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state, int w, int h,
                          ident_t *out_conf)
 {
     float scale_x, scale_y;
-    pl_buf global = pl_motion_get_global_buf(state);
+    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
+                                              struct sh_motion_obj);
+    pl_buf global = obj && obj->valid ? obj->global_flow : NULL;
     if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y)) {
         PL_ERR(sh, "sh_motion_global: no global motion estimate available!");
         return NULL_IDENT;
@@ -721,26 +712,6 @@ ident_t sh_motion_global(pl_shader sh, pl_shader_obj state, int w, int h,
         GLSLH("#define "$" global_conf\n", *out_conf);
     }
     return gm;
-}
-
-bool pl_motion_get_global(pl_shader_obj state, float *out_x, float *out_y,
-                          float *out_confidence)
-{
-    pl_buf global = pl_motion_get_global_buf(state);
-    if (!global)
-        return false;
-
-    struct global_buf_data data;
-    if (!pl_buf_read(state->gpu, global, 0, &data, sizeof(data)))
-        return false;
-
-    if (out_x)
-        *out_x = data.global_off[0];
-    if (out_y)
-        *out_y = data.global_off[1];
-    if (out_confidence)
-        *out_confidence = data.global_conf;
-    return true;
 }
 
 static bool params_eq(const struct pl_motion_estimate_params *a,
@@ -2615,16 +2586,14 @@ static bool motion_setup_refine(pl_gpu gpu, struct sh_motion_obj *obj,
 }
 
 // Creates all GPU objects needed for this motion estimation call. Whenever the
-// dimensions, parameters, directions or features change, this recreates the
+// dimensions, parameters or directions change, this recreates the
 // entire state from scratch, discarding the temporal state.
 static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
                          const struct pl_motion_estimate_params *params,
-                         enum pl_motion_direction direction,
-                         enum pl_motion_feature features)
+                         enum pl_motion_direction direction)
 {
     if (w == obj->frame_w && h == obj->frame_h &&
-        direction == obj->direction && features == obj->features &&
-        params_eq(&obj->params, params))
+        direction == obj->direction && params_eq(&obj->params, params))
         return true;
 
     PL_DEBUG(gpu, "pl_motion: (re)initializing motion state");
@@ -2633,7 +2602,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     obj->frame_w = w;
     obj->frame_h = h;
     obj->direction = direction;
-    obj->features = features;
 
     const int levels = pyramid_num_levels(w, h, params);
     pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 0,
@@ -2693,7 +2661,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
             goto error;
     }
 
-    if (features & PL_MOTION_GLOBAL) {
+    if (1) {
         if (!global_buf_create(gpu, &obj->scratch.sums,
                                MOTION_GLOBAL_SUMS * sizeof(int32_t), false))
             goto error;
@@ -2791,8 +2759,7 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     const int frame_h = input->a.tex->params.h;
     const int w = scaled_size(frame_w, params->scale / src_scale);
     const int h = scaled_size(frame_h, params->scale / src_scale);
-    if (!motion_setup(gpu, obj, w, h, params, input->direction,
-                      input->features))
+    if (!motion_setup(gpu, obj, w, h, params, input->direction))
         return false;
 
     if (obj->sig_prev == input->a.sig && obj->sig_next == input->b.sig && obj->valid) {
@@ -2949,35 +2916,6 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     return true;
 }
 
-// Defines `vec4 $interp_global(vec2 pos_a, vec2 pos_b, float t)`: the mix of
-// the frames, each sampled at the position offset by the global motion,
-// scaled by the frame's distance in time to the intermediate frame. Also
-// returns the global quality of the frame pair in `*out_conf`.
-static ident_t interp_global(pl_shader sh,
-                             const struct pl_frame_interp_input *input,
-                             const struct interp_frames *fr, ident_t *out_conf)
-{
-    const struct pl_tex_params *tpars = &input->a.tex->params;
-    ident_t gm = sh_motion_global(sh, *input->state, tpars->w, tpars->h, out_conf);
-    if (!gm)
-        return NULL_IDENT;
-
-    ident_t fn = sh_fresh(sh, "interp_global");
-    // clang-format off
-#pragma GLSLH /* interp_global */                                               \
-    vec4 $fn(vec2 pos_a, vec2 pos_b, float t)                                   \
-    {                                                                           \
-        /* A pixel in the intermediate frame finds its corresponding pixel in */\
-        /* frame `a` at (x,y) - t*gm, and in frame `b` at (x,y) + (1-t)*gm.   */\
-        vec2 pa = pos_a - t * $gm(pos_a) * ${fr->pt[0]};                        \
-        vec2 pb = pos_b + (1.0 - t) * $gm(pos_b) * ${fr->pt[1]};                \
-        return ${fr->mix}(pa, pb, t, 1.0, 1.0);                                 \
-    }
-    // clang-format on
-
-    return fn;
-}
-
 // Defines `vec4 $mix(vec4 a, vec4 b, float q)`, which behaves like mix()
 // but with a constant bias; range [-1.0, 1.0], see `params->strength`.
 static ident_t interp_mix(pl_shader sh, float bias)
@@ -3040,43 +2978,6 @@ static ident_t interp_quality(pl_shader sh, const struct pl_frame_interp_input *
     // clang-format on
 
     return fn;
-}
-
-// Mixes the two frames along the global motion, see `interp_global`
-static bool frame_interp_global(pl_shader sh,
-                                const struct pl_frame_interp_input *input,
-                                const struct pl_color_space *out_color,
-                                const struct pl_frame_interp_params *params)
-{
-    const struct pl_tex_params *tpars = &input->a.tex->params;
-    if (!sh_require(sh, PL_SHADER_SIG_NONE, tpars->w, tpars->h))
-        return false;
-
-    struct interp_frames fr;
-    if (!bind_frames(sh, input, out_color, &fr))
-        return false;
-
-    sh_describe(sh, "frame interpolation (global motion)");
-    ident_t conf, global = interp_global(sh, input, &fr, &conf);
-    ident_t mix = interp_mix(sh, params->strength);
-    if (!global)
-        return false;
-
-    const float t = PL_CLAMP(input->t, 0.0f, 1.0f);
-
-    // clang-format off
-#pragma GLSL /* pl_shader_frame_interp (global motion) */                       \
-    vec4 color;                                                                 \
-    {                                                                           \
-    float t = ${dynamic float: t};                                              \
-    vec2 pos_a = ${fr.pos[0]}, pos_b = ${fr.pos[1]};                            \
-    vec4 fallback = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                       \
-    color = $global(pos_a, pos_b, t);                                           \
-    color = $mix(fallback, color, $conf);                                       \
-    }
-    // clang-format on
-
-    return true;
 }
 
 // Draws the forward flow with the Middlebury color wheel
@@ -3378,15 +3279,7 @@ bool pl_shader_frame_interp(pl_shader sh,
 
     struct pl_motion_estimate_params me_params = params->motion;
     enum pl_motion_direction me_dir;
-    enum pl_motion_feature me_features = 0;
     switch (params->algo) {
-    case PL_FRAME_INTERP_GLOBAL_MOTION:
-        me_dir = PL_MOTION_FORWARD;
-        me_features = PL_MOTION_GLOBAL;
-        // The global motion is estimated from the blocks, refining the
-        // fields would be wasted
-        me_params.block_size_fine = me_params.block_size_coarse;
-        break;
     case PL_FRAME_INTERP_VISUALIZE:
         me_dir = PL_MOTION_FORWARD;
         break;
@@ -3396,7 +3289,6 @@ bool pl_shader_frame_interp(pl_shader sh,
     case PL_FRAME_INTERP_GATHER:
     case PL_FRAME_INTERP_QUALITY:
         me_dir = PL_MOTION_BOTH;
-        me_features = PL_MOTION_GLOBAL;
         break;
     case PL_FRAME_INTERP_ALGO_COUNT:
     default:
@@ -3412,7 +3304,6 @@ bool pl_shader_frame_interp(pl_shader sh,
         .a         = input->a,
         .b         = input->b,
         .direction = me_dir,
-        .features  = me_features,
         .state     = input->state,
     ), &me_params);
     if (!ok)
@@ -3424,9 +3315,6 @@ bool pl_shader_frame_interp(pl_shader sh,
     // Each algorithm must fail before modifying `sh` where possible, see
     // `pl_shader_frame_interp` documentation
     switch (params->algo) {
-    case PL_FRAME_INTERP_GLOBAL_MOTION:
-        ok = frame_interp_global(sh, input, &out_color, params);
-        break;
     case PL_FRAME_INTERP_VISUALIZE:
         ok = frame_interp_visualize(sh, input, &out_color);
         break;

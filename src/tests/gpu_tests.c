@@ -3049,17 +3049,11 @@ static void pl_motion_tests(pl_gpu gpu)
             .a          = frame[0],
             .b          = frame[1],
             .direction  = PL_MOTION_BOTH,
-            .features   = PL_MOTION_GLOBAL,
             .state      = &state,
         ), pl_motion_estimate_params( .scale = scale )));
 
         float fs_x, fs_y;
         REQUIRE(pl_motion_scale(state, W, H, &fs_x, &fs_y));
-
-        float gx, gy;
-        REQUIRE(pl_motion_get_global(state, &gx, &gy, NULL));
-        REQUIRE_FEQ(fs_x * gx - DX, 0.0, 0.1);
-        REQUIRE_FEQ(fs_y * gy - DY, 0.0, 0.1);
 
         for (int i = 0; i < 2; i++) {
             enum pl_motion_direction dir = i ? PL_MOTION_BACKWARD : PL_MOTION_FORWARD;
@@ -3118,13 +3112,6 @@ static void pl_motion_tests(pl_gpu gpu)
             for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
                 for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
                     REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-3);
-            }
-            break;
-        case PL_FRAME_INTERP_GLOBAL_MOTION:
-            // Near the edges, one of the two source samples falls offscreen
-            for (int y = abs(DY) / 2; y < H - abs(DY) / 2; y++) {
-                for (int x = abs(DX) / 2; x < W - abs(DX) / 2; x++)
-                    REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-4);
             }
             break;
         case PL_FRAME_INTERP_VISUALIZE:

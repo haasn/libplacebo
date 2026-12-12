@@ -33,12 +33,6 @@ enum pl_motion_direction {
     PL_MOTION_BOTH = PL_MOTION_FORWARD | PL_MOTION_BACKWARD,
 };
 
-// Additional motion estimation outputs to compute, besides the
-// flow vectors themselves.
-enum pl_motion_feature {
-    PL_MOTION_GLOBAL    = 1 << 0,   // pl_motion_get_global()
-};
-
 // Tunable parameters. Kept separate from the per-call inputs so that callers
 // can reuse unchanging configurations.
 //
@@ -126,9 +120,6 @@ struct pl_motion_estimate_input {
     // Direction(s) of flow to compute. Must be non-zero.
     enum pl_motion_direction direction;
 
-    // Optional extra set of features to compute.
-    enum pl_motion_feature features;
-
     // Persistent state. This is owned by the caller and must be freed using
     // `pl_shader_obj_destroy`. May point at NULL on first use.
     pl_shader_obj *state;
@@ -181,53 +172,18 @@ PL_API void pl_motion_reset(pl_shader_obj state);
 PL_API pl_tex pl_motion_get_flow(pl_shader_obj state,
                                  enum pl_motion_direction dir);
 
-// Returns the buffer holding the global motion model of the frame pair, or
-// NULL. The returned buffer is owned by the state object.
-//
-// The corresponding (PL_DESC_BUF_STORAGE) layout is:
-//
-//     layout(std430) buffer {
-//         mat2  global_matrix;     // offset 0
-//         vec2  global_offset;     // offset 16
-//         float global_confidence; // offset 24
-//     };
-//
-// The global motion vector at a position `p` of the frame, in normalized
-// coordinates from -1.0 to 1.0, is `global_matrix * p + global_offset`. It
-// points from frame A to frame B; negate it for the backward direction.
-//
-// `global_confidence` is the mean quality of the (non-occluded) vectors.
-//
-// See pl_motion_get_flow(), pl_motion_scale(), PL_MOTION_GLOBAL.
-PL_API pl_buf pl_motion_get_global_buf(pl_shader_obj state);
-
 // Returns the scaling factors to adapt the flow field (as returned by
-// `pl_motion_get_flow` and `pl_motion_get_global{,_buf}`) to an arbitrary
-// frame of size `w x h`.
+// `pl_motion_get_flow`) to an arbitrary frame of size `w x h`.
 //
 // Returns false if no motion has been estimated.
 PL_API bool pl_motion_scale(pl_shader_obj state, int w, int h,
                             float *scale_x, float *scale_y);
-
-// Helper to read and access the last global motion buffer from the GPU.
-// Returns the global motion at the center of the frame (`global_offset`),
-// or false if no global motion is available.
-//
-// Note: This will block until the result is available, and should therefore
-// be avoided except as a debugging aid.
-PL_API bool pl_motion_get_global(pl_shader_obj state, float *out_x,
-                                 float *out_y, float *out_confidence);
 
 // Algorithm used for frame interpolation when enabled.
 enum pl_frame_interp_algo {
     // Every pixel is gathered from both frames, along the motion vectors
     // estimated locally at its position.
     PL_FRAME_INTERP_GATHER = 0,
-
-    // A naive frame mixing algorithm that simply samples from the source
-    // frames, offset by the global motion vector. Should be avoided for
-    // anything except static pans.
-    PL_FRAME_INTERP_GLOBAL_MOTION,
 
     // --- Debugging aids to visualize the flow field and metadata
 
