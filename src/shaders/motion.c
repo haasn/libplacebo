@@ -2243,10 +2243,9 @@ static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
     return true;
 }
 
-// Returns the filled fields of level `weights_level` in `weights`
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int w, int h, int levels, pl_tex flow[NUM_DIRS],
-                                int weights_level, pl_tex weights[NUM_DIRS])
+                                int weights_level)
 {
     // The search covers the trailing partial blocks as well
     const int bs = obj->params.block_size_coarse;
@@ -2312,8 +2311,6 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
         }
     }
 
-    for (enum dir d = 0; d < NUM_DIRS; d++)
-        weights[d] = coarse[d].elem[weights_level];
     return true;
 }
 
@@ -2404,8 +2401,8 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     const int weights_level = PL_MIN(MOTION_GLOBAL_WEIGHT_LEVEL, levels - 1);
 
     // The latest field of each direction, that the next stages start from
-    pl_tex field[NUM_DIRS] = {0}, weights[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, w, h, levels, field, weights_level, weights))
+    pl_tex field[NUM_DIRS] = {0};
+    if (!motion_setup_search(gpu, obj, w, h, levels, field, weights_level))
         goto error;
 
     if (!motion_setup_refine(gpu, obj, w, h, field))
