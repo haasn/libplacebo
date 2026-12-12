@@ -412,16 +412,16 @@ static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
         sc_comp, &resources, active));
 
     // Allocate HLSL registers for each resource type
-    alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources,
-                            SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, stage);
-    alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources,
-                            SPVC_RESOURCE_TYPE_SEPARATE_IMAGE, stage);
-    alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources,
-                            SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, stage);
-    alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources,
-                            SPVC_RESOURCE_TYPE_STORAGE_BUFFER, stage);
-    alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources,
-                            SPVC_RESOURCE_TYPE_STORAGE_IMAGE, stage);
+    static const spvc_resource_type res_types[] = {
+        SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
+        SPVC_RESOURCE_TYPE_SEPARATE_IMAGE,
+        SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
+        SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
+        SPVC_RESOURCE_TYPE_STORAGE_IMAGE,
+    };
+    for (int i = 0; i < PL_ARRAY_SIZE(res_types); i++)
+        if (!alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources, res_types[i], stage))
+            goto error;
 
     if (stage == GLSL_SHADER_COMPUTE) {
         // Check if the gl_NumWorkGroups builtin is used. If it is, we have to
