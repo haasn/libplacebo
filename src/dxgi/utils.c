@@ -488,3 +488,9 @@ bool pl_dxgi_check_software(pl_log log, bool external_adapter,
     pl_msg(log, level, "Using a software adapter");
     return true;
 }
+
+uint64_t pl_dxgi_timestamp_to_ns(uint64_t timestamp, uint64_t freq)
+{
+    static const uint64_t ns_per_s = 1000000000llu;
+    return timestamp / freq * ns_per_s + timestamp % freq * ns_per_s / freq;
+}

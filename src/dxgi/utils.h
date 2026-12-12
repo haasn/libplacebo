@@ -91,6 +91,8 @@ IDXGIAdapter1 *pl_dxgi_get_adapter(pl_log log, LUID adapter_luid);
 bool pl_dxgi_log_adapter(pl_log log, IDXGIAdapter1 *adapter, const char *api,
                          bool *software);
 
+uint64_t pl_dxgi_timestamp_to_ns(uint64_t timestamp, uint64_t freq);
+
 // Log the use of a software adapter and return whether it is allowed.
 // `external_adapter` says that the user picked the adapter or the device.
 bool pl_dxgi_check_software(pl_log log, bool external_adapter,
