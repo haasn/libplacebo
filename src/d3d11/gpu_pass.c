@@ -145,6 +145,27 @@ static const char *get_shader_target(pl_gpu gpu, enum glsl_shader_stage stage)
     return NULL;
 }
 
+// Value of pl_hlsl_binding.binding for the constant buffer that holds
+// gl_NumWorkGroups as three uints, which the HLSL needs in place of the builtin
+#define PL_HLSL_BINDING_NUM_WORKGROUPS (-1)
+
+struct pl_hlsl_binding {
+    int binding;
+    int cbv;
+    int srv;
+    int uav;
+    int sampler;
+};
+
+struct pl_hlsl_params {
+    enum glsl_shader_stage stage;
+    int shader_model; // The HLSL shader model times ten
+
+    // Sets the registers of a descriptor. A failure fails the translation.
+    bool (*assign)(void *priv, struct pl_hlsl_binding *binding);
+    void *priv;
+};
+
 static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
 {
     static const SpvExecutionModel spv_execution_model[] = {
@@ -159,7 +180,7 @@ static SpvExecutionModel stage_to_spv(enum glsl_shader_stage stage)
     do {                                                                    \
         spvc_result res = (cmd);                                            \
         if (res != SPVC_SUCCESS) {                                          \
-            PL_ERR(gpu, "%s: %s (%d) (%s:%d)",                              \
+            pl_err(log, "%s: %s (%d) (%s:%d)",                              \
                    #cmd, sc ? spvc_context_get_last_error_string(sc) : "",  \
                    res, __FILE__, __LINE__);                                \
             goto error;                                                     \
@@ -196,25 +217,18 @@ static spvc_result buffer_block_has_decoration(spvc_compiler sc_comp,
     return res;
 }
 
-static bool alloc_hlsl_reg_bindings(pl_gpu gpu, pl_pass pass,
-                                    struct d3d_pass_stage *pass_s,
-                                    spvc_context sc,
-                                    spvc_compiler sc_comp,
-                                    spvc_resources resources,
-                                    spvc_resource_type res_type,
-                                    enum glsl_shader_stage stage)
+static bool set_hlsl_reg_bindings(pl_log log,
+                                  const struct pl_hlsl_params *params,
+                                  spvc_context sc,
+                                  spvc_compiler sc_comp,
+                                  spvc_resources resources,
+                                  spvc_resource_type res_type)
 {
-    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
-    struct pl_pass_d3d11 *pass_p = PL_PRIV(pass);
     const spvc_reflected_resource *res_list;
     size_t res_count;
 
     SC(spvc_resources_get_resource_list_for_type(resources, res_type,
                                                  &res_list, &res_count));
-
-    // In a raster pass, one of the UAV slots is used by the runtime for the RTV
-    int uav_offset = stage == GLSL_SHADER_COMPUTE ? 0 : 1;
-    int max_uavs = p->max_uavs - uav_offset;
 
     for (int i = 0; i < res_count; i++) {
         unsigned int binding = spvc_compiler_get_decoration(sc_comp,
@@ -223,12 +237,6 @@ static bool alloc_hlsl_reg_bindings(pl_gpu gpu, pl_pass pass,
             res_list[i].id, SpvDecorationDescriptorSet);
         if (descriptor_set != 0)
             continue;
-
-        spvc_hlsl_resource_binding hlslbind;
-        spvc_hlsl_resource_binding_init(&hlslbind);
-        hlslbind.stage = stage_to_spv(stage);
-        hlslbind.binding = binding;
-        hlslbind.desc_set = descriptor_set;
 
         bool has_cbv = false, has_sampler = false, has_srv = false, has_uav = false;
         switch (res_type) {
@@ -271,50 +279,25 @@ static bool alloc_hlsl_reg_bindings(pl_gpu gpu, pl_pass pass,
             break;
         }
 
-        if (has_cbv) {
-            hlslbind.cbv.register_binding = pass_s->cbvs.num;
-            PL_ARRAY_APPEND(pass, pass_s->cbvs, binding);
-            if (pass_s->cbvs.num > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
-                PL_ERR(gpu, "Too many constant buffers in shader");
-                goto error;
-            }
-        }
+        struct pl_hlsl_binding bind = {
+            .binding = binding,
+            .cbv = has_cbv ? 0 : -1,
+            .srv = has_srv ? 0 : -1,
+            .uav = has_uav ? 0 : -1,
+            .sampler = has_sampler ? 0 : -1,
+        };
+        if (!params->assign(params->priv, &bind))
+            goto error;
 
-        if (has_sampler) {
-            hlslbind.sampler.register_binding = pass_s->samplers.num;
-            PL_ARRAY_APPEND(pass, pass_s->samplers, binding);
-            if (pass_s->samplers.num > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
-                PL_ERR(gpu, "Too many samplers in shader");
-                goto error;
-            }
-        }
-
-        if (has_srv) {
-            hlslbind.srv.register_binding = pass_s->srvs.num;
-            PL_ARRAY_APPEND(pass, pass_s->srvs, binding);
-            if (pass_s->srvs.num > p->max_srvs) {
-                PL_ERR(gpu, "Too many SRVs in shader");
-                goto error;
-            }
-        }
-
-        if (has_uav) {
-            // UAV registers are shared between the vertex and fragment shaders
-            // in a raster pass, so check if the UAV for this resource has
-            // already been allocated
-            int slot = 0;
-            while (slot < pass_p->uavs.num && pass_p->uavs.elem[slot] != binding)
-                slot++;
-
-            hlslbind.uav.register_binding = slot + uav_offset;
-            if (slot == pass_p->uavs.num) {
-                PL_ARRAY_APPEND(pass, pass_p->uavs, binding);
-                if (pass_p->uavs.num > max_uavs) {
-                    PL_ERR(gpu, "Too many UAVs in shader");
-                    goto error;
-                }
-            }
-        }
+        spvc_hlsl_resource_binding hlslbind;
+        spvc_hlsl_resource_binding_init(&hlslbind);
+        hlslbind.stage = stage_to_spv(params->stage);
+        hlslbind.binding = binding;
+        hlslbind.desc_set = descriptor_set;
+        hlslbind.cbv.register_binding = PL_MAX(bind.cbv, 0);
+        hlslbind.srv.register_binding = PL_MAX(bind.srv, 0);
+        hlslbind.uav.register_binding = PL_MAX(bind.uav, 0);
+        hlslbind.sampler.register_binding = PL_MAX(bind.sampler, 0);
 
         SC(spvc_compiler_hlsl_add_resource_binding(sc_comp, &hlslbind));
     }
@@ -324,34 +307,14 @@ error:
     return false;
 }
 
-static const char *shader_names[] = {
-    [GLSL_SHADER_VERTEX]   = "vertex",
-    [GLSL_SHADER_FRAGMENT] = "fragment",
-    [GLSL_SHADER_COMPUTE]  = "compute",
-};
-
-static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
-                                     struct d3d_pass_stage *pass_s,
-                                     enum glsl_shader_stage stage,
-                                     const char *glsl)
+// Translate a SPIR-V module to HLSL. The result is allocated from `alloc`.
+static char *pl_spirv_to_hlsl(pl_log log, void *alloc, pl_str spirv,
+                              const struct pl_hlsl_params *params)
 {
-    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
-    struct pl_pass_d3d11 *pass_p = PL_PRIV(pass);
-    void *tmp = pl_tmp(NULL);
     spvc_context sc = NULL;
     spvc_compiler sc_comp = NULL;
     const char *hlsl = NULL;
-    ID3DBlob *out = NULL;
-    ID3DBlob *errors = NULL;
-    HRESULT hr;
-
-    pl_clock_t start = pl_clock_now();
-    pl_str spirv = pl_spirv_compile_glsl(p->spirv, tmp, gpu->glsl, stage, glsl);
-    if (!spirv.len)
-        goto error;
-
-    pl_clock_t after_glsl = pl_clock_now();
-    pl_log_cpu_time(gpu->log, start, after_glsl, "translating GLSL to SPIR-V");
+    char *out = NULL;
 
     SC(spvc_context_create(&sc));
 
@@ -366,24 +329,15 @@ static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
     spvc_compiler_options sc_opts;
     SC(spvc_compiler_create_compiler_options(sc_comp, &sc_opts));
 
-    int sc_shader_model;
-    if (p->fl >= D3D_FEATURE_LEVEL_11_0) {
-        sc_shader_model = 50;
-    } else if (p->fl >= D3D_FEATURE_LEVEL_10_1) {
-        sc_shader_model = 41;
-    } else {
-        sc_shader_model = 40;
-    }
-
     SC(spvc_compiler_options_set_uint(sc_opts,
-        SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, sc_shader_model));
+        SPVC_COMPILER_OPTION_HLSL_SHADER_MODEL, params->shader_model));
 
-    // Unlike Vulkan and OpenGL, in D3D11, the clip-space is "flipped" with
+    // Unlike Vulkan and OpenGL, in Direct3D, the clip-space is "flipped" with
     // respect to framebuffer-space. In other words, if you render to a pixel at
     // (0, -1), you have to sample from (0, 1) to get the value back. We unflip
     // it by setting the following option, which inserts the equivalent of
     // `gl_Position.y = -gl_Position.y` into the vertex shader
-    if (stage == GLSL_SHADER_VERTEX) {
+    if (params->stage == GLSL_SHADER_VERTEX) {
         SC(spvc_compiler_options_set_bool(sc_opts,
             SPVC_COMPILER_OPTION_FLIP_VERTEX_Y, SPVC_TRUE));
     }
@@ -411,7 +365,7 @@ static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
     SC(spvc_compiler_create_shader_resources_for_active_variables(
         sc_comp, &resources, active));
 
-    // Allocate HLSL registers for each resource type
+    // Set the HLSL registers for each resource type
     static const spvc_resource_type res_types[] = {
         SPVC_RESOURCE_TYPE_SAMPLED_IMAGE,
         SPVC_RESOURCE_TYPE_SEPARATE_IMAGE,
@@ -420,33 +374,36 @@ static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
         SPVC_RESOURCE_TYPE_STORAGE_IMAGE,
     };
     for (int i = 0; i < PL_ARRAY_SIZE(res_types); i++)
-        if (!alloc_hlsl_reg_bindings(gpu, pass, pass_s, sc, sc_comp, resources, res_types[i], stage))
+        if (!set_hlsl_reg_bindings(log, params, sc, sc_comp, resources, res_types[i]))
             goto error;
 
-    if (stage == GLSL_SHADER_COMPUTE) {
+    if (params->stage == GLSL_SHADER_COMPUTE) {
         // Check if the gl_NumWorkGroups builtin is used. If it is, we have to
-        // emulate it with a constant buffer, so allocate it a CBV register.
+        // emulate it with a constant buffer, so set a CBV register for it.
         spvc_variable_id num_workgroups_id =
             spvc_compiler_hlsl_remap_num_workgroups_builtin(sc_comp);
         if (num_workgroups_id) {
-            pass_p->num_workgroups_used = true;
+            struct pl_hlsl_binding bind = {
+                .binding = PL_HLSL_BINDING_NUM_WORKGROUPS,
+                .cbv = 0,
+                .srv = -1,
+                .uav = -1,
+                .sampler = -1,
+            };
+            if (!params->assign(params->priv, &bind))
+                goto error;
 
+            // The register is looked up by set and binding. Set 1 keeps the
+            // buffer apart from the descriptors, which are all in set 0.
             spvc_hlsl_resource_binding binding;
             spvc_hlsl_resource_binding_init(&binding);
-            binding.stage = stage_to_spv(stage);
-            binding.binding = pass_p->max_binding + 1;
-
-            // Allocate a CBV register for the buffer
-            binding.cbv.register_binding = pass_s->cbvs.num;
-            PL_ARRAY_APPEND(pass, pass_s->cbvs, HLSL_BINDING_NUM_WORKGROUPS);
-            if (pass_s->cbvs.num >
-                    D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
-                PL_ERR(gpu, "Not enough constant buffer slots for gl_NumWorkGroups");
-                goto error;
-            }
+            binding.stage = stage_to_spv(params->stage);
+            binding.desc_set = 1;
+            binding.cbv.register_binding = bind.cbv;
 
             spvc_compiler_set_decoration(sc_comp, num_workgroups_id,
-                                         SpvDecorationDescriptorSet, 0);
+                                         SpvDecorationDescriptorSet,
+                                         binding.desc_set);
             spvc_compiler_set_decoration(sc_comp, num_workgroups_id,
                                          SpvDecorationBinding, binding.binding);
 
@@ -455,6 +412,138 @@ static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
     }
 
     SC(spvc_compiler_compile(sc_comp, &hlsl));
+    out = pl_str0dup0(alloc, hlsl);
+
+error:
+    if (sc)
+        spvc_context_destroy(sc);
+    return out;
+}
+
+struct hlsl_reg_alloc {
+    pl_gpu gpu;
+    pl_pass pass;
+    struct d3d_pass_stage *pass_s;
+    enum glsl_shader_stage stage;
+};
+
+// Gives a descriptor the next free register of each kind of view it needs
+static bool alloc_hlsl_reg_bindings(void *priv, struct pl_hlsl_binding *bind)
+{
+    const struct hlsl_reg_alloc *alloc = priv;
+    pl_gpu gpu = alloc->gpu;
+    pl_pass pass = alloc->pass;
+    struct d3d_pass_stage *pass_s = alloc->pass_s;
+    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
+    struct pl_pass_d3d11 *pass_p = PL_PRIV(pass);
+
+    int binding = bind->binding;
+    if (binding == PL_HLSL_BINDING_NUM_WORKGROUPS) {
+        binding = HLSL_BINDING_NUM_WORKGROUPS;
+        pass_p->num_workgroups_used = true;
+    }
+
+    // In a raster pass, one of the UAV slots is used by the runtime for the RTV
+    int uav_offset = alloc->stage == GLSL_SHADER_COMPUTE ? 0 : 1;
+    int max_uavs = p->max_uavs - uav_offset;
+
+    if (bind->cbv >= 0) {
+        bind->cbv = pass_s->cbvs.num;
+        PL_ARRAY_APPEND(pass, pass_s->cbvs, binding);
+        if (pass_s->cbvs.num > D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) {
+            PL_ERR(gpu, "Too many constant buffers in shader");
+            return false;
+        }
+    }
+
+    if (bind->sampler >= 0) {
+        bind->sampler = pass_s->samplers.num;
+        PL_ARRAY_APPEND(pass, pass_s->samplers, binding);
+        if (pass_s->samplers.num > D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT) {
+            PL_ERR(gpu, "Too many samplers in shader");
+            return false;
+        }
+    }
+
+    if (bind->srv >= 0) {
+        bind->srv = pass_s->srvs.num;
+        PL_ARRAY_APPEND(pass, pass_s->srvs, binding);
+        if (pass_s->srvs.num > p->max_srvs) {
+            PL_ERR(gpu, "Too many SRVs in shader");
+            return false;
+        }
+    }
+
+    if (bind->uav >= 0) {
+        // UAV registers are shared between the vertex and fragment shaders
+        // in a raster pass, so check if the UAV for this resource has
+        // already been allocated
+        int slot = 0;
+        while (slot < pass_p->uavs.num && pass_p->uavs.elem[slot] != binding)
+            slot++;
+
+        bind->uav = slot + uav_offset;
+        if (slot == pass_p->uavs.num) {
+            PL_ARRAY_APPEND(pass, pass_p->uavs, binding);
+            if (pass_p->uavs.num > max_uavs) {
+                PL_ERR(gpu, "Too many UAVs in shader");
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static const char *shader_names[] = {
+    [GLSL_SHADER_VERTEX]   = "vertex",
+    [GLSL_SHADER_FRAGMENT] = "fragment",
+    [GLSL_SHADER_COMPUTE]  = "compute",
+};
+
+static ID3DBlob *shader_compile_glsl(pl_gpu gpu, pl_pass pass,
+                                     struct d3d_pass_stage *pass_s,
+                                     enum glsl_shader_stage stage,
+                                     const char *glsl)
+{
+    struct pl_gpu_d3d11 *p = PL_PRIV(gpu);
+    void *tmp = pl_tmp(NULL);
+    const char *hlsl = NULL;
+    ID3DBlob *out = NULL;
+    ID3DBlob *errors = NULL;
+    HRESULT hr;
+
+    pl_clock_t start = pl_clock_now();
+    pl_str spirv = pl_spirv_compile_glsl(p->spirv, tmp, gpu->glsl, stage, glsl);
+    if (!spirv.len)
+        goto error;
+
+    pl_clock_t after_glsl = pl_clock_now();
+    pl_log_cpu_time(gpu->log, start, after_glsl, "translating GLSL to SPIR-V");
+
+    struct hlsl_reg_alloc reg_alloc = {
+        .gpu = gpu,
+        .pass = pass,
+        .pass_s = pass_s,
+        .stage = stage,
+    };
+    struct pl_hlsl_params hlsl_params = {
+        .stage = stage,
+        .assign = alloc_hlsl_reg_bindings,
+        .priv = &reg_alloc,
+    };
+
+    if (p->fl >= D3D_FEATURE_LEVEL_11_0) {
+        hlsl_params.shader_model = 50;
+    } else if (p->fl >= D3D_FEATURE_LEVEL_10_1) {
+        hlsl_params.shader_model = 41;
+    } else {
+        hlsl_params.shader_model = 40;
+    }
+
+    hlsl = pl_spirv_to_hlsl(gpu->log, tmp, spirv, &hlsl_params);
+    if (!hlsl)
+        goto error;
 
     pl_clock_t after_spvc = pl_clock_now();
     pl_log_cpu_time(gpu->log, after_glsl, after_spvc, "translating SPIR-V to HLSL");
@@ -480,8 +569,6 @@ error:;
         pl_msg_source(gpu->log, level, hlsl);
     }
 
-    if (sc)
-        spvc_context_destroy(sc);
     SAFE_RELEASE(errors);
     pl_free(tmp);
     return out;
