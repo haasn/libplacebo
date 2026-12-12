@@ -1932,17 +1932,14 @@ static const struct pl_buffer_var global_sums_var = {
 };
 
 // Reusable helper to create global motion and scratch buffers.
-static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size,
-                              bool host_readable)
+static bool global_buf_create(pl_gpu gpu, pl_buf *buf, size_t size)
 {
     // .initial_data doesn't care if it is larger than .size
     static const uint32_t zero[16] = { 0 };
     pl_assert(size <= sizeof(zero));
     *buf = pl_buf_create(
         gpu, pl_buf_params(.size = size, .storable = true,
-                           .host_readable = host_readable,
-                           .memory_type = host_readable ? PL_BUF_MEM_AUTO
-                                                        : PL_BUF_MEM_DEVICE,
+                           .memory_type = PL_BUF_MEM_DEVICE,
                            .initial_data = zero, .debug_tag = PL_DEBUG_TAG, ));
 
     if (!*buf) {
@@ -2663,11 +2660,11 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
 
     if (1) {
         if (!global_buf_create(gpu, &obj->scratch.sums,
-                               MOTION_GLOBAL_SUMS * sizeof(int32_t), false))
+                               MOTION_GLOBAL_SUMS * sizeof(int32_t)))
             goto error;
 
         if (!global_buf_create(gpu, &obj->global_flow,
-                               sizeof(struct global_buf_data), true))
+                               sizeof(struct global_buf_data)))
             goto error;
 
         // From the blocks, even if the field is refined
@@ -3277,7 +3274,6 @@ bool pl_shader_frame_interp(pl_shader sh,
     if (!input || !input->state)
         return false;
 
-    struct pl_motion_estimate_params me_params = params->motion;
     enum pl_motion_direction me_dir;
     switch (params->algo) {
     case PL_FRAME_INTERP_VISUALIZE:
@@ -3305,7 +3301,7 @@ bool pl_shader_frame_interp(pl_shader sh,
         .b         = input->b,
         .direction = me_dir,
         .state     = input->state,
-    ), &me_params);
+    ), &params->motion);
     if (!ok)
         return false;
 
