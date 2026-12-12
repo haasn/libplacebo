@@ -53,6 +53,9 @@ bool pl_dxgi_sw_resize(pl_swapchain sw, int *width, int *height)
             return false;
         }
 
+        if (p->release_buffers)
+            p->release_buffers(sw);
+
         HRESULT hr = IDXGISwapChain_ResizeBuffers(p->swapchain, 0, w, h,
                                                   p->csp_map.fmt, desc.Flags);
         if (FAILED(hr)) {
@@ -470,7 +473,7 @@ bool pl_dxgi_sw_create(pl_swapchain sw,
             break;
 
         p->after_error(sw, hr);
-        if (flip) {
+        if (flip && !params->flip_only) {
             PL_DEBUG(sw, "Failed to create flip-model swapchain, trying bitblt");
             flip = false;
             continue;

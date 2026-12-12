@@ -46,6 +46,9 @@ struct dxgi_swapchain {
     // Handles a failed call and returns the HRESULT to log
     HRESULT (*after_error)(pl_swapchain sw, HRESULT hr);
 
+    // Drops the references to the buffers, called before resize. Optional.
+    void (*release_buffers)(pl_swapchain sw);
+
     // Currently requested or applied swap chain configuration.
     struct dxgi_csp_mapping csp_map;
 };
@@ -60,6 +63,9 @@ struct dxgi_swapchain_params {
     int height;
     bool blit;
     UINT flags;
+
+    // Fail instead of falling back to the bitblt presentation model
+    bool flip_only;
 
     // For a swapchain that uses the flip presentation model
     UINT buffer_count;
