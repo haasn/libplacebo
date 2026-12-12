@@ -210,27 +210,6 @@ void pl_d3d11_destroy(pl_d3d11 *ptr)
     pl_free_ptr((void **) ptr);
 }
 
-static bool pl_dxgi_check_software(pl_log log, bool external_adapter,
-                                   bool allow_software, bool force_software)
-{
-    // The allow_software flag only applies if the API user didn't manually
-    // specify an adapter or a device
-    if (!allow_software && !external_adapter) {
-        // If we got this far with allow_software set, the primary adapter
-        // must be a software adapter
-        pl_err(log, "Primary adapter is a software adapter");
-        return false;
-    }
-
-    // If a software adapter was manually specified, don't show a warning
-    enum pl_log_level level = PL_LOG_WARN;
-    if (external_adapter || force_software)
-        level = PL_LOG_INFO;
-
-    pl_msg(log, level, "Using a software adapter");
-    return true;
-}
-
 pl_d3d11 pl_d3d11_create(pl_log log, const struct pl_d3d11_params *params)
 {
     params = PL_DEF(params, &pl_d3d11_default_params);
