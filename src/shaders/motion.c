@@ -678,40 +678,15 @@ static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
 #undef VAR
 };
 
-ident_t sh_motion_global(pl_shader sh, pl_shader_obj state, int w, int h,
-                         ident_t *out_conf)
+// Defines a `float global_confidence`, ranging from 0.0 to 1.0
+static ident_t global_conf(pl_shader sh, const struct sh_motion_obj *obj)
 {
-    float scale_x, scale_y;
-    struct sh_motion_obj *obj = SH_OBJ_LOOKUP(state, PL_SHADER_OBJ_MOTION,
-                                              struct sh_motion_obj);
-    pl_buf global = obj && obj->valid ? obj->global_flow : NULL;
-    if (!global || !pl_motion_scale(state, w, h, &scale_x, &scale_y)) {
-        PL_ERR(sh, "sh_motion_global: no global motion estimate available!");
-        return NULL_IDENT;
-    }
+    bind_buf(sh, "global_motion_desc", obj->global_flow,
+             PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
 
-    pl_assert(global->params.size >= sizeof(struct global_buf_data));
-
-    bind_buf(sh, "global_motion_desc", global, PL_DESC_ACCESS_READONLY,
-             global_buf_vars, GLOBAL_BUF_NUM_VARS);
-
-    ident_t sx = sh_var_float(sh, "scale_x", scale_x, true);
-    ident_t sy = sh_var_float(sh, "scale_y", scale_y, true);
-    ident_t gm = sh_fresh(sh, "global_motion");
-    // clang-format off
-#pragma GLSLH /* sh_motion_global */                                            \
-    vec2 $gm(vec2 pos)                                                          \
-    {                                                                           \
-        vec2 p = 2.0 * pos - vec2(1.0);                                         \
-        return vec2($sx, $sy) * (global_mat * p + global_off);                  \
-    }
-
-    // clang-format on
-    if (out_conf) {
-        *out_conf = sh_fresh(sh, "global_conf");
-        GLSLH("#define "$" global_conf\n", *out_conf);
-    }
-    return gm;
+    ident_t conf = sh_fresh(sh, "global_conf");
+    GLSLH("#define "$" global_conf\n", conf);
+    return conf;
 }
 
 static bool params_eq(const struct pl_motion_estimate_params *a,
@@ -2948,10 +2923,7 @@ static ident_t interp_quality(pl_shader sh, const struct pl_frame_interp_input *
     ident_t fn = sh_fresh(sh, "quality");
     if (!obj->quality) {
         /* Fall back to global quality average instead */
-        ident_t gconf;
-        if (!sh_motion_global(sh, state, obj->frame_w, obj->frame_h, &gconf))
-            return NULL_IDENT;
-        GLSLH("#define "$"(pos) "$"\n", fn, gconf);
+        GLSLH("#define "$"(pos) "$"\n", fn, global_conf(sh, obj));
         return fn;
     }
 
