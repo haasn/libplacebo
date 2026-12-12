@@ -105,7 +105,7 @@ void pl_d3d11_timer_end(pl_gpu gpu, pl_timer timer)
         timer->pending++;
 }
 
-static uint64_t timestamp_to_ns(uint64_t timestamp, uint64_t freq)
+static uint64_t pl_dxgi_timestamp_to_ns(uint64_t timestamp, uint64_t freq)
 {
     static const uint64_t ns_per_s = 1000000000llu;
     return timestamp / freq * ns_per_s + timestamp % freq * ns_per_s / freq;
@@ -153,7 +153,7 @@ static uint64_t d3d11_timer_query(pl_gpu gpu, pl_timer timer)
         timer->pending--;
         pl_d3d11_flush_message_queue(ctx, "After timer query");
 
-        uint64_t ns = timestamp_to_ns(end - start, dj.Frequency);
+        uint64_t ns = pl_dxgi_timestamp_to_ns(end - start, dj.Frequency);
         return PL_MAX(ns, 1);
 
     error:
