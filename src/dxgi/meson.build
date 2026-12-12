@@ -6,6 +6,7 @@ if components.get('d3d11')
   sources += [
     'dxgi/debug.c',
     'dxgi/formats.c',
+    'dxgi/hlsl.c',
     'dxgi/utils.c',
   ]
 endif
