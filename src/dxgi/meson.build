@@ -7,6 +7,7 @@ if components.get('d3d11')
     'dxgi/debug.c',
     'dxgi/formats.c',
     'dxgi/hlsl.c',
+    'dxgi/swapchain.c',
     'dxgi/utils.c',
   ]
 endif
