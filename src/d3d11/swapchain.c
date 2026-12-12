@@ -398,14 +398,15 @@ static void update_swapchain_color_config(pl_swapchain sw,
 
     // Set format first, as not all colorspaces are supported with each formats
     int w = 0, h = 0;
+    p->csp_map.d3d11_fmt = csp_map.d3d11_fmt;
     if (!d3d11_sw_resize(sw, &w, &h))
-        csp_map.d3d11_fmt = old_map.d3d11_fmt;
+        p->csp_map.d3d11_fmt = csp_map.d3d11_fmt = old_map.d3d11_fmt;
 
     pick_colorspace(sw, &csp_map, csp, swapchain3);
 
-    if (p->csp_map.d3d11_fmt == csp_map.d3d11_fmt &&
-        p->csp_map.d3d11_csp == csp_map.d3d11_csp &&
-        pl_color_space_equal(&p->csp_map.out_csp, &csp_map.out_csp))
+    if (old_map.d3d11_fmt == csp_map.d3d11_fmt &&
+        old_map.d3d11_csp == csp_map.d3d11_csp &&
+        pl_color_space_equal(&old_map.out_csp, &csp_map.out_csp))
         goto cleanup;
 
     PL_INFO(ctx, "%s swap chain configuration%s: format: %s, color space: %s.",
@@ -419,8 +420,11 @@ static void update_swapchain_color_config(pl_swapchain sw,
     if (!swapchain3)
         goto cleanup;
 
-    if (!set_swapchain_metadata(ctx, swapchain3, &p->csp_map))
+    if (!set_swapchain_metadata(ctx, swapchain3, &p->csp_map)) {
+        // The buffers have the new format, the color space is the old one
         p->csp_map = old_map;
+        p->csp_map.d3d11_fmt = csp_map.d3d11_fmt;
+    }
 
     pl_d3d11_flush_message_queue(ctx, "After colorspace hint");
 
