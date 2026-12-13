@@ -1267,9 +1267,11 @@ const struct pl_opt_t pl_option_list[] = {
                {"default", &pl_frame_interp_default_params})),
     OPT_ENUM("frame_interp_algo", "Frame interpolation algorithm", frame_interp_params.algo, LIST(
              {"gather",         PL_FRAME_INTERP_GATHER},
-             {"visualize",      PL_FRAME_INTERP_VISUALIZE},
-             {"quality",        PL_FRAME_INTERP_QUALITY},
-             {"occlusion",      PL_FRAME_INTERP_OCCLUSION})),
+             {"visualize",      PL_FRAME_INTERP_VISUALIZE})),
+    OPT_ENUM("frame_interp_visualize", "Frame interpolation visualization mode", frame_interp_params.visualize, LIST(
+             {"flow",           PL_MOTION_VISUALIZE_FLOW},
+             {"quality",        PL_MOTION_VISUALIZE_QUALITY},
+             {"occlusion",      PL_MOTION_VISUALIZE_OCCLUSION})),
     OPT_FLOAT("frame_interp_strength", "Frame interpolation strength",
               frame_interp_params.strength, .min = -1.0, .max = 1.0),
     OPT_INT("frame_interp_trace_steps", "Gather interpolation trace steps",

@@ -3085,6 +3085,9 @@ static void pl_motion_tests(pl_gpu gpu)
     }
 
     for (enum pl_frame_interp_algo algo = 0; algo < PL_FRAME_INTERP_ALGO_COUNT; algo++) {
+        if (algo == PL_FRAME_INTERP_VISUALIZE)
+            continue; // not a real interpolation mode
+
         printf("- test pl_shader_frame_interp algo %d\n", (int) algo);
         pl_shader sh = pl_dispatch_begin(dp);
         REQUIRE(pl_shader_frame_interp(sh, pl_frame_interp_input(
@@ -3105,22 +3108,34 @@ static void pl_motion_tests(pl_gpu gpu)
             .ptr = data,
         )));
 
-        switch (algo) {
-        case PL_FRAME_INTERP_GATHER:
-            // The vectors near the edges come from content that leaves the
-            // frame, so they are not exact
-            for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
-                for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
-                    REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-3);
-            }
-            break;
-        case PL_FRAME_INTERP_VISUALIZE:
-        case PL_FRAME_INTERP_QUALITY:
-        case PL_FRAME_INTERP_OCCLUSION:
-            break;
-        case PL_FRAME_INTERP_ALGO_COUNT:
-            pl_unreachable();
+        // The vectors near the edges come from content that leaves the
+        // frame, so they are not exact
+        for (int y = 2 * abs(DX); y < H - 2 * abs(DX); y++) {
+            for (int x = 2 * abs(DX); x < W - 2 * abs(DX); x++)
+                REQUIRE_FEQ(data[y][x], motion_pattern(0.5f, x, y), 1e-3);
         }
+        break;
+    }
+
+    for (enum pl_motion_visualize_mode mode = 0; mode < PL_MOTION_VISUALIZE_MODE_COUNT; mode++) {
+        printf("- test pl_shader_frame_interp visualize mode %d\n", (int) mode);
+        pl_shader sh = pl_dispatch_begin(dp);
+        REQUIRE(pl_shader_frame_interp(sh, pl_frame_interp_input(
+            .gpu        = gpu,
+            .dispatch   = dp,
+            .state      = &state,
+            .a          = frame[0],
+            .b          = frame[1],
+            .t          = 0.5f,
+            .out_color  = pl_color_space_srgb,
+        ), pl_frame_interp_params(
+            .algo       = PL_FRAME_INTERP_VISUALIZE,
+            .visualize  = mode,
+        )));
+        REQUIRE(pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = fbo,
+        )));
     }
 
     pl_shader_obj_destroy(&state);

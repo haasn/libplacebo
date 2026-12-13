@@ -185,20 +185,27 @@ enum pl_frame_interp_algo {
     // estimated locally at its position.
     PL_FRAME_INTERP_GATHER = 0,
 
-    // --- Debugging aids to visualize the flow field and metadata
-
-    // Visualize the flow field using the Middlebury color wheel, with the
-    // magnitude of the motion as saturation.
+    // Debugging aid to visualize the flow field or its metadata, as selected
+    // by `pl_frame_interp_params.visualize`.
     PL_FRAME_INTERP_VISUALIZE,
 
-    // Visualize the (local) flow quality of the frame pair.
-    PL_FRAME_INTERP_QUALITY,
-
-    // Visualize the occlusion maps of the forward and backward fields, in
-    // magenta and cyan respectively.
-    PL_FRAME_INTERP_OCCLUSION,
-
     PL_FRAME_INTERP_ALGO_COUNT,
+};
+
+// What to draw for PL_FRAME_INTERP_VISUALIZE.
+enum pl_motion_visualize_mode {
+    // The flow field (.xy), using the Middlebury color wheel, with the
+    // magnitude of the motion as saturation.
+    PL_MOTION_VISUALIZE_FLOW = 0,
+
+    // The (low passed) regional flow quality of the frame pair.
+    PL_MOTION_VISUALIZE_QUALITY,
+
+    // The raw vector quality maps of the forward and backward fields (.z),
+    // in magenta and cyan respectively.
+    PL_MOTION_VISUALIZE_OCCLUSION,
+
+    PL_MOTION_VISUALIZE_MODE_COUNT,
 };
 
 struct pl_frame_interp_params {
@@ -229,6 +236,11 @@ struct pl_frame_interp_params {
     //
     // A value of 0 disables this. Odd numbers are recommended.
     int trace_steps;
+
+    // --- PL_FRAME_INTERP_VISUALIZE only
+
+    // What to visualize.
+    enum pl_motion_visualize_mode visualize;
 };
 
 #define PL_FRAME_INTERP_DEFAULTS                                               \

@@ -3018,15 +3018,24 @@ bool pl_shader_frame_interp(pl_shader sh,
 
     enum pl_motion_direction me_dir;
     switch (params->algo) {
-    case PL_FRAME_INTERP_VISUALIZE:
-        me_dir = PL_MOTION_FORWARD;
-        break;
-    case PL_FRAME_INTERP_OCCLUSION:
-        me_dir = PL_MOTION_BOTH;
-        break;
     case PL_FRAME_INTERP_GATHER:
-    case PL_FRAME_INTERP_QUALITY:
         me_dir = PL_MOTION_BOTH;
+        break;
+    case PL_FRAME_INTERP_VISUALIZE:
+        switch (params->visualize) {
+        case PL_MOTION_VISUALIZE_FLOW:
+            me_dir = PL_MOTION_FORWARD;
+            break;
+        case PL_MOTION_VISUALIZE_QUALITY:
+        case PL_MOTION_VISUALIZE_OCCLUSION:
+            me_dir = PL_MOTION_BOTH;
+            break;
+        case PL_MOTION_VISUALIZE_MODE_COUNT:
+        default:
+            PL_ERR(sh, "pl_shader_frame_interp: invalid visualize mode %d!",
+                   (int) params->visualize);
+            return false;
+        }
         break;
     case PL_FRAME_INTERP_ALGO_COUNT:
     default:
@@ -3053,17 +3062,23 @@ bool pl_shader_frame_interp(pl_shader sh,
     // Each algorithm must fail before modifying `sh` where possible, see
     // `pl_shader_frame_interp` documentation
     switch (params->algo) {
-    case PL_FRAME_INTERP_VISUALIZE:
-        ok = frame_interp_visualize(sh, input, &out_color);
-        break;
-    case PL_FRAME_INTERP_QUALITY:
-        ok = frame_interp_quality(sh, input, &out_color);
-        break;
-    case PL_FRAME_INTERP_OCCLUSION:
-        ok = frame_interp_map(sh, input, 2, "occlusion", &out_color);
-        break;
     case PL_FRAME_INTERP_GATHER:
         ok = frame_interp_gather(sh, input, &out_color, params);
+        break;
+    case PL_FRAME_INTERP_VISUALIZE:
+        switch (params->visualize) {
+        case PL_MOTION_VISUALIZE_FLOW:
+            ok = frame_interp_visualize(sh, input, &out_color);
+            break;
+        case PL_MOTION_VISUALIZE_QUALITY:
+            ok = frame_interp_quality(sh, input, &out_color);
+            break;
+        case PL_MOTION_VISUALIZE_OCCLUSION:
+            ok = frame_interp_map(sh, input, 2, "occlusion", &out_color);
+            break;
+        case PL_MOTION_VISUALIZE_MODE_COUNT:
+            pl_unreachable(); // rejected above
+        }
         break;
     case PL_FRAME_INTERP_ALGO_COUNT:
         pl_unreachable(); // rejected above
