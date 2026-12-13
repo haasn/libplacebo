@@ -473,11 +473,23 @@ static bool render_loop(struct plplay *p)
     pl_swapchain_swap_buffers(p->win->swapchain);
     window_poll(p->win, false);
 
-    double pts_target = 0.0, prev_pts = 0.0;
+    double pts_target = 0.0, prev_pts = 0.0, pts_base = 0.0;
+    bool was_paused = false;
 
     while (!p->win->window_lost) {
         if (window_get_key(p->win, KEY_ESC))
             break;
+
+        if (window_key_pressed(p->win, KEY_SPACE))
+            p->paused = !p->paused;
+        if (!p->step_fps)
+            p->step_fps = content_fps(p);
+        if (window_key_pressed(p->win, KEY_PERIOD))
+            step_by_fps(p, p->step_fps);
+        if (window_key_pressed(p->win, KEY_N))
+            step_to_next_frame(p);
+        if (window_key_pressed(p->win, KEY_V))
+            step_by_fps(p, vsync_fps(p));
 
         if (p->toggle_fullscreen || window_key_pressed(p->win, KEY_F))
             window_toggle_fullscreen(p->win, !window_is_fullscreen(p->win));
@@ -497,9 +509,24 @@ static bool render_loop(struct plplay *p)
 
         struct pl_queue_params *qparams = &params;
         qparams->timeout = 0; // non-blocking update
-        qparams->pts = fmax(pts_target, pl_clock_diff(ts_pre_update, ts_start));
+        if (p->step > 0) {
+            // Step relative to the last PTS, with a matching vsync hint
+            qparams->pts += p->step;
+            qparams->vsync_duration = p->step;
+            p->step   = 0.0;
+            p->paused = true;
+        } else if (!p->paused) {
+            if (was_paused) {
+                // Resume real-time playback from the paused PTS
+                ts_start = ts_pre_update;
+                pts_base = qparams->pts;
+                qparams->vsync_duration = 0.0;
+            }
+            qparams->pts = fmax(pts_target, pts_base + pl_clock_diff(ts_pre_update, ts_start));
+        }
+        was_paused = p->paused;
         p->stats.current_pts = qparams->pts;
-        if (qparams->pts != prev_pts)
+        if (!p->paused && qparams->pts != prev_pts)
             log_time(&p->stats.pts_interval, qparams->pts - prev_pts);
         prev_pts = qparams->pts;
 
@@ -533,7 +560,7 @@ retry:
         if (pts_target) {
             pl_gpu_flush(p->win->gpu);
             pl_clock_t ts_wait = pl_clock_now();
-            double pts_now = pl_clock_diff(ts_wait, ts_start);
+            double pts_now = pts_base + pl_clock_diff(ts_wait, ts_start);
             if (pts_target >= pts_now) {
                 log_time(&p->stats.sleep, pts_target - pts_now);
                 pl_thread_sleep(pts_target - pts_now);
@@ -565,6 +592,9 @@ retry:
         log_time(&p->stats.swap, pl_clock_diff(ts_post_swap, ts_post_submit));
 
         window_poll(p->win, false);
+
+        if (p->paused)
+            continue;
 
         // In content-timed mode (frame mixing and interpolation disabled),
         // delay rendering until the next frame should become visible

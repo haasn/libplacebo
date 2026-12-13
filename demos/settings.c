@@ -322,6 +322,36 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             nk_tree_pop(nk);
         }
 
+        if (nk_tree_push(nk, NK_TREE_NODE, "Playback controls", NK_MAXIMIZED)) {
+            char label[32];
+            nk_layout_row_dynamic(nk, 24, 2);
+            if (nk_button_label(nk, p->paused ? "Play" : "Pause"))
+                p->paused = !p->paused;
+            nk_labelf(nk, NK_TEXT_LEFT, "PTS: %.3f", p->stats.current_pts);
+
+            static const int rates[] = { 24, 30, 50, 60, 120, 144, 240 };
+            const int num_rates = sizeof(rates) / sizeof(rates[0]);
+            nk_layout_row_dynamic(nk, 24, num_rates);
+            for (int i = 0; i < num_rates; i++) {
+                snprintf(label, sizeof(label), "1/%d", rates[i]);
+                if (nk_button_label(nk, label))
+                    step_by_fps(p, rates[i]);
+            }
+
+            nk_layout_row_dynamic(nk, 24, 2);
+            nk_property_float(nk, "Custom (1/s)", 0.0f, &p->step_fps, 1000.0f, 1.0f, 0.01f);
+            if (nk_button_label(nk, "Advance"))
+                step_by_fps(p, p->step_fps);
+
+            double vsync = vsync_fps(p);
+            if (nk_button_label(nk, "Next frame"))
+                step_to_next_frame(p);
+            snprintf(label, sizeof(label), "One vsync (1/%.2f)", vsync);
+            if (nk_button_label(nk, label))
+                step_by_fps(p, vsync);
+            nk_tree_pop(nk);
+        }
+
         if (nk_tree_push(nk, NK_TREE_NODE, "Image scaling", NK_MAXIMIZED)) {
             const struct pl_filter_config *f;
             static const char *scale_none = "None (Built-in sampling)";

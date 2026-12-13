@@ -60,6 +60,11 @@ struct plplay {
     bool fps_override;
     float fps;
 
+    // playback controls
+    bool paused;
+    double step;          // requested PTS step in seconds, or 0 if none
+    float step_fps;       // custom step, 0 until initialized from the content FPS
+
     // ICC profile
     pl_icc_object icc;
     char *icc_name;
@@ -114,6 +119,41 @@ static inline double next_frame_pts(pl_queue queue, double pts)
     }
 
     return 0.0;
+}
+
+static inline double content_fps(const struct plplay *p)
+{
+    double fps = av_q2d(p->stream->avg_frame_rate);
+    return fps > 0 ? fps : pl_queue_estimate_fps(p->input->queue);
+}
+
+static inline double vsync_fps(const struct plplay *p)
+{
+    if (p->fps_override)
+        return p->fps;
+
+    // Not pl_queue_estimate_vps(), since stepping feeds into that estimate
+    const struct timing *t = &p->stats.vsync_interval;
+    return t->sum > 0 ? t->count / t->sum : 0.0;
+}
+
+// Steps by 1/fps, which also becomes the custom step
+static inline void step_by_fps(struct plplay *p, double fps)
+{
+    if (fps <= 0)
+        return;
+    p->step_fps = fps;
+    p->step = 1.0 / fps;
+}
+
+// Steps to the next frame, but sets the custom step to a full frame
+static inline void step_to_next_frame(struct plplay *p)
+{
+    double pts = p->stats.current_pts;
+    double next = next_frame_pts(p->input->queue, pts);
+    if (next)
+        p->step = next - pts;
+    p->step_fps = content_fps(p);
 }
 
 static inline void apply_csp_overrides(struct plplay *p, struct pl_color_space *csp)
