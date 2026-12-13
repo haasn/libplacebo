@@ -70,9 +70,11 @@ struct stage {
     int level;     // level of the luma pyramids it works on
 
     // Only for the inline fill, see `motion_fill_inline`
-    pl_tex parent;  // filled field that `input` was refined from, or NULL
-    int block_size;  // pixels of `level` per vector of `input`
-    int parent_size; // the same for `parent`
+    pl_tex parent;       // filled field that `input` was refined from, or NULL
+    pl_tex other_filled; // filled field of the other direction, or NULL
+    pl_buf conf_out;     // if set, measure global confidence
+    int block_size;      // pixels of `level` per vector of `input`
+    int parent_size;     // the same for `parent`
 
     // Only for the motion search, see `motion_plan`
     int radius;     // search radius, in pixels of `level`
@@ -112,8 +114,9 @@ struct sh_motion_obj {
     // Global motion model of the frame pair, or NULL
     pl_buf global_flow;
 
-    // The (blurred) quality map, or NULL to use global quality alone.
-    pl_tex quality;
+    // The (blurred) quality map and global confidence
+    pl_tex quality; // If NULL, fall back to `confidence`
+    pl_buf confidence;
 
     // Passes of the estimation, in the order they run
     PL_ARRAY(struct stage) stages;
@@ -575,6 +578,7 @@ static void motion_uninit(pl_gpu gpu, void *ptr)
     pl_free(obj->stages.elem);
     pl_buf_destroy(gpu, &obj->global_flow);
     pl_buf_destroy(gpu, &obj->scratch.sums);
+    pl_buf_destroy(gpu, &obj->confidence);
     for (int i = 0; i < PL_ARRAY_SIZE(obj->cand_lut); i++)
         pl_shader_obj_destroy(&obj->cand_lut[i]);
     memset(obj, 0, sizeof(*obj));
@@ -678,14 +682,30 @@ static const struct pl_buffer_var global_buf_vars[GLOBAL_BUF_NUM_VARS] = {
 #undef VAR
 };
 
+static const struct pl_buffer_var confidence_var = {
+    .var = {
+        .name  = "conf_sums",
+        .type  = PL_VAR_SINT,
+        .dim_v = 2, /* num, denom */
+        .dim_m = 1,
+        .dim_a = 1,
+    },
+    .layout = {
+        .size   = 2 * sizeof(int32_t),
+        .stride = 2 * sizeof(int32_t),
+    },
+};
+
 // Defines a `float global_confidence`, ranging from 0.0 to 1.0
 static ident_t global_conf(pl_shader sh, const struct sh_motion_obj *obj)
 {
-    bind_buf(sh, "global_motion_desc", obj->global_flow,
-             PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
+    bind_buf(sh, "confidence", obj->confidence, PL_DESC_ACCESS_READONLY,
+             &confidence_var, 1);
 
-    ident_t conf = sh_fresh(sh, "global_conf");
-    GLSLH("#define "$" global_conf\n", conf);
+    ident_t conf = sh_fresh(sh, "confidence");
+#pragma GLSLH \
+    #define $conf (conf_sums.y > 0 ? float(conf_sums.x) / float(conf_sums.y) : 0.0)
+
     return conf;
 }
 
@@ -1797,6 +1817,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int bs     = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
+    const bool need_quality = s->conf_out;
 
     // Each parent vector covers `blocks` x `blocks` vectors, and is scaled by
     // `scale`: the coarse levels are filled from the level above, the refined
@@ -1804,16 +1825,27 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int blocks = s->parent_size / bs;
     const float scale = bs == obj->params.block_size_coarse ? 2.0f : 1.0f;
 
+    // The sums are means, so that they cannot overflow
+    const float sum_scale = (float) MOTION_GLOBAL_SCALE / (grid_w * grid_h);
+
     pl_shader sh = pass_begin(dispatch, 8, 8, 0,
                               "motion inline fill (%dx%d)", grid_w, grid_h);
     if (!sh)
         return false;
+
+    const bool has_subgroups = sh_glsl(sh).subgroup_size > 0;
 
     ident_t flow_in  = bind_tex(sh, "flow_in", s->input);
     ident_t other    = bind_tex(sh, "other", s->other);
     ident_t flow_out = bind_img(sh, "flow_out", s->output);
     ident_t quad     = sh_tex_quad(sh, 0x3, other, &s->other->params);
     ident_t parent   = has_parent ? bind_tex(sh, "parent", s->parent) : NULL_IDENT;
+    ident_t filled   = need_quality ? bind_tex(sh, "filled", s->other_filled) : NULL_IDENT;
+
+    if (s->conf_out) {
+        bind_buf(sh, "conf_out", s->conf_out, PL_DESC_ACCESS_READWRITE,
+                 &confidence_var, 1);
+    }
 
     // clang-format off
 #pragma GLSL /* motion_fill_inline */                                           \
@@ -1881,6 +1913,37 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
         @}                                                                      \
                                                                                 \
         imageStore($flow_out, flow_pos, vec4(mv, conf, local));                 \
+                                                                                \
+        @if (need_quality) {                                                    \
+            /* Content occluded in one direction is still seen by the other */  \
+            vec4 fwd    = texelFetch($filled, flow_pos, 0);                     \
+            vec2 lo     = vec2(flow_pos * bs);                                  \
+            vec2 center = 0.5 * (lo + min(lo + vec2(bs), tex_size));            \
+            vec2 to_fwd = center + fwd.xy;                                      \
+            vec2 to_bwd = center + mv;                                          \
+            bool in_fwd = all(greaterThanEqual(to_fwd, vec2(0.0))) &&           \
+                          all(lessThan(to_fwd, tex_size));                      \
+            bool in_bwd = all(greaterThanEqual(to_bwd, vec2(0.0))) &&           \
+                          all(lessThan(to_bwd, tex_size));                      \
+            float quality = max(in_fwd ? fwd.z * fwd.w : 0.0,                   \
+                                in_bwd ? conf * local : 0.0);                   \
+            float inside  = in_fwd || in_bwd ? 1.0 : 0.0;                       \
+        @}                                                                      \
+                                                                                \
+        @if (s->conf_out) {                                                     \
+            float scale = ${dynamic float: sum_scale};                          \
+            @if (has_subgroups) {                                               \
+                float sum_q = subgroupAdd(quality);                             \
+                float sum_n = subgroupAdd(inside);                              \
+                if (subgroupElect()) {                                          \
+                    atomicAdd(conf_sums.x, int(round(sum_q * scale)));          \
+                    atomicAdd(conf_sums.y, int(round(sum_n * scale)));          \
+                }                                                               \
+            @} else {                                                           \
+                atomicAdd(conf_sums.x, int(round(quality * scale)));            \
+                atomicAdd(conf_sums.y, int(round(inside * scale)));             \
+            @}                                                                  \
+        @}                                                                      \
     }
     // clang-format on
 
@@ -2174,10 +2237,7 @@ static bool motion_quality_blur(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ident_t in  = sh_bind(sh, s->input, PL_TEX_ADDRESS_MIRROR,
                           PL_TEX_SAMPLE_LINEAR, "input", NULL, NULL, NULL);
     ident_t out = bind_img(sh, "output", s->output);
-    if (is_vertical) {
-        bind_buf(sh, "global_motion_in", obj->global_flow,
-                 PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
-    }
+    ident_t conf = is_vertical ? global_conf(sh, obj) : NULL_IDENT;
 
     // clang-format off
 #pragma GLSL /* motion_quality_blur */                                          \
@@ -2211,7 +2271,7 @@ static bool motion_quality_blur(pl_dispatch dispatch, struct sh_motion_obj *obj,
     }                                                                           \
     @if (is_vertical) {                                                         \
         /* Mean over the blocks inside the frame, if there are any */           \
-        float quality = sum.y > 1e-3 ? sum.x / sum.y : global_conf;             \
+        float quality = sum.y > 1e-3 ? sum.x / sum.y : $conf;                   \
         imageStore($out, out_pos, vec4(quality));                               \
     @} else {                                                                   \
         imageStore($out, out_pos, vec4(sum, 0.0, 0.0));                         \
@@ -2425,9 +2485,10 @@ static void add_stage(struct sh_motion_obj *obj, pl_tex *input, struct stage sta
 #define ADD_STAGE(obj, input, ...) \
     add_stage(obj, input, (struct stage){ __VA_ARGS__ })
 
-static void add_inline_fill(struct sh_motion_obj *obj, enum dir d, int level,
-                            int bs, int pbs, pl_tex *field, pl_tex other,
-                            pl_tex parent, pl_tex output)
+// Returns the stage, valid until the next one is added
+static struct stage *add_inline_fill(struct sh_motion_obj *obj, enum dir d,
+                                     int level, int bs, int pbs, pl_tex *field,
+                                     pl_tex other, pl_tex parent, pl_tex output)
 {
     ADD_STAGE(obj, field, motion_fill_inline, d, output,
         .level      = level,
@@ -2436,6 +2497,7 @@ static void add_inline_fill(struct sh_motion_obj *obj, enum dir d, int level,
         .block_size = bs,
         .parent_size = pbs,
     );
+    return &obj->stages.elem[obj->stages.num - 1];
 }
 
 static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
@@ -2507,8 +2569,15 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
 
         const pl_tex unfilled[NUM_DIRS] = { flow[FWD], flow[BWD] };
         for (enum dir d = 0; d < NUM_DIRS; d++) {
-            add_inline_fill(obj, d, i, bs, 2 * bs, &flow[d], unfilled[!d],
-                            parent[d], coarse[d].elem[i]);
+            struct stage *fill;
+            fill = add_inline_fill(obj, d, i, bs, 2 * bs, &flow[d],
+                                   unfilled[!d], parent[d], coarse[d].elem[i]);
+
+            // Content occluded in one direction is still seen by the other
+            if (d == NUM_DIRS - 1 && i == weights_level) {
+                fill->conf_out     = obj->confidence;
+                fill->other_filled = flow[!d];
+            }
 
             if (i == levels - 1)
                 ADD_STAGE(obj, &flow[d], motion_gain_pass, d);
@@ -2592,6 +2661,16 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .renderable = true,
         .storable   = fmt->caps & PL_FMT_CAP_STORABLE,
     );
+
+    obj->confidence = pl_buf_create(gpu, pl_buf_params(
+        .size           = confidence_var.layout.size,
+        .storable       = true,
+        .host_writable  = true,
+        .memory_type    = PL_BUF_MEM_DEVICE,
+        .debug_tag      = PL_DEBUG_TAG,
+    ));
+    if (!obj->confidence)
+        goto error;
 
     // The level of the search pyramid to take the weights from
     const int weights_level = PL_MIN(MOTION_GLOBAL_WEIGHT_LEVEL, levels - 1);
@@ -2769,6 +2848,10 @@ bool pl_motion_estimate(const struct pl_motion_estimate_input *input,
     }
     if (!pl_pyramid_build(gpu, input->dispatch, &obj->dir[BWD].input))
         goto error;
+
+    static const int32_t zero[2] = {0};
+    pl_assert(sizeof(zero) >= confidence_var.layout.size);
+    pl_buf_write(gpu, obj->confidence, 0, zero, sizeof(zero));
 
     bool ok = true;
     for (int i = 0; ok && i < obj->stages.num; i++) {
