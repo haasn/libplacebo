@@ -321,12 +321,12 @@ static void sh_partial_sums(pl_shader sh, enum pl_var_type type, uint8_t comps,
 
 // Fixed point scale of the sums of the global confidence. Integer atomics keep
 // the sums independent of the order of the blocks.
-#define MOTION_GLOBAL_SCALE (1 << 28)
+#define MOTION_CONFIDENCE_SCALE (1 << 28)
 
 // Pyramid level to take the global confidence from. Larger blocks are less
 // affected by local mismatch, but too large ones lock onto repeating patterns
 // too easily.
-#define MOTION_GLOBAL_WEIGHT_LEVEL 2
+#define MOTION_CONFIDENCE_LEVEL 2
 
 // Minimum resolution of the blurred quality map, in texels per sigma
 #define MOTION_QUALITY_TEXELS_PER_SIGMA 4
@@ -1778,7 +1778,7 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const float scale = bs == obj->params.block_size_coarse ? 2.0f : 1.0f;
 
     // The sums are means, so that they cannot overflow
-    const float sum_scale = (float) MOTION_GLOBAL_SCALE / (grid_w * grid_h);
+    const float sum_scale = (float) MOTION_CONFIDENCE_SCALE / (grid_w * grid_h);
 
     pl_shader sh = pass_begin(dispatch, 8, 8, 0,
                               "motion inline fill (%dx%d)", grid_w, grid_h);
@@ -2245,7 +2245,7 @@ static bool add_inpaint(pl_gpu gpu, struct sh_motion_obj *obj, enum dir d,
 
 static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                 int w, int h, int levels, pl_tex flow[NUM_DIRS],
-                                int weights_level)
+                                int conf_level)
 {
     // The search covers the trailing partial blocks as well
     const int bs = obj->params.block_size_coarse;
@@ -2300,7 +2300,7 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
             // Content occluded in one direction is still seen by the other
             if (d == NUM_DIRS - 1) {
                 fill->other_filled = flow[!d];
-                if (i == weights_level)
+                if (i == conf_level)
                     fill->conf_out = obj->confidence;
                 if (i == 0)
                     fill->quality_out = obj->quality;
@@ -2397,12 +2397,12 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     if (!obj->confidence)
         goto error;
 
-    // The level of the search pyramid to take the weights from
-    const int weights_level = PL_MIN(MOTION_GLOBAL_WEIGHT_LEVEL, levels - 1);
+    // The level of the search pyramid to take the global confidence from
+    const int conf_level = PL_MIN(MOTION_CONFIDENCE_LEVEL, levels - 1);
 
     // The latest field of each direction, that the next stages start from
     pl_tex field[NUM_DIRS] = {0};
-    if (!motion_setup_search(gpu, obj, w, h, levels, field, weights_level))
+    if (!motion_setup_search(gpu, obj, w, h, levels, field, conf_level))
         goto error;
 
     if (!motion_setup_refine(gpu, obj, w, h, field))
