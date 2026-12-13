@@ -479,7 +479,7 @@ static bool render_loop(struct plplay *p)
         if (window_get_key(p->win, KEY_ESC))
             break;
 
-        if (p->toggle_fullscreen)
+        if (p->toggle_fullscreen || window_key_pressed(p->win, KEY_F))
             window_toggle_fullscreen(p->win, !window_is_fullscreen(p->win));
 
         update_colorspace_hint(p, &params);
