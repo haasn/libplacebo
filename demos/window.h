@@ -41,12 +41,16 @@ enum key {
     KEY_F,
     KEY_N,
     KEY_V,
+    KEY_NB,
 };
 
 void window_get_cursor(const struct window *win, int *x, int *y);
 void window_get_scroll(const struct window *win, float *dx, float *dy);
 bool window_get_button(const struct window *win, enum button);
 bool window_get_key(const struct window *win, enum key);
+// Whether the key went down/up between the last two calls to window_poll()
+bool window_key_pressed(const struct window *win, enum key);
+bool window_key_released(const struct window *win, enum key);
 char *window_get_file(const struct window *win);
 bool window_toggle_fullscreen(const struct window *win, bool fullscreen);
 bool window_is_fullscreen(const struct window *win);

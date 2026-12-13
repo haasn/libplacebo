@@ -72,9 +72,15 @@ void window_destroy(struct window **win)
 #endif
 }
 
+static bool key_prev[KEY_NB], key_cur[KEY_NB];
+
 void window_poll(struct window *win, bool block)
 {
-    return win->impl->poll(win, block);
+    win->impl->poll(win, block);
+    for (int i = 0; i < KEY_NB; i++) {
+        key_prev[i] = key_cur[i];
+        key_cur[i]  = win->impl->get_key(win, i);
+    }
 }
 
 void window_get_cursor(const struct window *win, int *x, int *y)
@@ -95,6 +101,16 @@ bool window_get_button(const struct window *win, enum button btn)
 bool window_get_key(const struct window *win, enum key key)
 {
     return win->impl->get_key(win, key);
+}
+
+bool window_key_pressed(const struct window *win, enum key key)
+{
+    return key_cur[key] && !key_prev[key];
+}
+
+bool window_key_released(const struct window *win, enum key key)
+{
+    return !key_cur[key] && key_prev[key];
 }
 
 char *window_get_file(const struct window *win)
