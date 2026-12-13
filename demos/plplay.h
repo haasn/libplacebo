@@ -102,6 +102,20 @@ struct plplay {
 
 void update_settings(struct plplay *p, const struct pl_frame *target);
 
+// Returns the PTS of the first queued frame after `pts`, or 0 if none
+static inline double next_frame_pts(pl_queue queue, double pts)
+{
+    struct pl_source_frame next;
+    for (int i = 0;; i++) {
+        if (!pl_queue_peek(queue, i, &next))
+            break;
+        if (next.pts > pts)
+            return next.pts;
+    }
+
+    return 0.0;
+}
+
 static inline void apply_csp_overrides(struct plplay *p, struct pl_color_space *csp)
 {
     if (p->force_prim) {

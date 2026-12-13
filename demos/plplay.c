@@ -568,17 +568,8 @@ retry:
 
         // In content-timed mode (frame mixing and interpolation disabled),
         // delay rendering until the next frame should become visible
-        if (!opts->params.frame_mixer && !opts->params.frame_interp_params) {
-            struct pl_source_frame next;
-            for (int i = 0;; i++) {
-                if (!pl_queue_peek(p->input->queue, i, &next))
-                    break;
-                if (next.pts > qparams->pts) {
-                    pts_target = next.pts;
-                    break;
-                }
-            }
-        }
+        if (!opts->params.frame_mixer && !opts->params.frame_interp_params)
+            pts_target = next_frame_pts(p->input->queue, qparams->pts);
 
         if (p->fps_override)
             pts_target = fmax(pts_target, qparams->pts + 1.0 / p->fps);
