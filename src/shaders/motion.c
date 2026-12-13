@@ -72,6 +72,7 @@ struct stage {
     // Only for the inline fill, see `motion_fill_inline`
     pl_tex parent;       // filled field that `input` was refined from, or NULL
     pl_tex other_filled; // filled field of the other direction, or NULL
+    pl_tex quality_out;  // if set, write block quality
     pl_buf conf_out;     // if set, measure global confidence
     int block_size;      // pixels of `level` per vector of `input`
     int parent_size;     // the same for `parent`
@@ -1817,7 +1818,11 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     const int bs     = s->block_size;
     const int grid_w = s->input->params.w, grid_h = s->input->params.h;
     const bool has_parent = s->parent != NULL;
-    const bool need_quality = s->conf_out;
+    const bool need_quality = s->conf_out || s->quality_out;
+
+    // We can only apply the global quality gate if the pass measuring it
+    // and the pass writing the quality are not the same
+    const bool has_quality_gate = s->quality_out && !s->conf_out;
 
     // Each parent vector covers `blocks` x `blocks` vectors, and is scaled by
     // `scale`: the coarse levels are filled from the level above, the refined
@@ -1841,6 +1846,8 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
     ident_t quad     = sh_tex_quad(sh, 0x3, other, &s->other->params);
     ident_t parent   = has_parent ? bind_tex(sh, "parent", s->parent) : NULL_IDENT;
     ident_t filled   = need_quality ? bind_tex(sh, "filled", s->other_filled) : NULL_IDENT;
+    ident_t qual_out = s->quality_out ? bind_img(sh, "qual_out", s->quality_out) : NULL_IDENT;
+    ident_t gconf    = has_quality_gate ? global_conf(sh, obj) : NULL_IDENT;
 
     if (s->conf_out) {
         bind_buf(sh, "conf_out", s->conf_out, PL_DESC_ACCESS_READWRITE,
@@ -1928,6 +1935,13 @@ static bool motion_fill_inline(pl_dispatch dispatch, struct sh_motion_obj *obj,
             float quality = max(in_fwd ? fwd.z * fwd.w : 0.0,                   \
                                 in_bwd ? conf * local : 0.0);                   \
             float inside  = in_fwd || in_bwd ? 1.0 : 0.0;                       \
+            @if (has_quality_gate) {                                            \
+                const float scene_lo = ${const float: MOTION_SCENE_THRESHOLD_LO};\
+                const float scene_hi = ${const float: MOTION_SCENE_THRESHOLD_HI};\
+                quality *= smoothstep(scene_lo, scene_hi, $gconf);              \
+            @}                                                                  \
+            @if (s->quality_out)                                                \
+                imageStore($qual_out, flow_pos, vec4(quality, inside, 0.0, 0.0));\
         @}                                                                      \
                                                                                 \
         @if (s->conf_out) {                                                     \
@@ -2028,10 +2042,6 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
                  PL_DESC_ACCESS_READONLY, global_buf_vars, GLOBAL_BUF_NUM_VARS);
     }
 
-    ident_t blocks_out = NULL_IDENT;
-    if (s->blocks_out)
-        blocks_out = bind_img(sh, "blocks_out", s->blocks_out);
-
     // clang-format off
 #pragma GLSLH /* motion_global_sum_pass */                                      \
     const int num_sums = ${const int: num_sums};                                \
@@ -2110,18 +2120,7 @@ static bool motion_global_sum_pass(pl_dispatch dispatch,
     barrier();                                                                  \
                                                                                 \
     if (tid < num_sums && s_sums[tid] != 0)                                     \
-        atomicAdd(global_sums[tid], s_sums[tid]);                               \
-                                                                                \
-    @if (blocks_out != NULL_IDENT) {                                            \
-        const float scene_lo = ${const float: MOTION_SCENE_THRESHOLD_LO};       \
-        const float scene_hi = ${const float: MOTION_SCENE_THRESHOLD_HI};       \
-        float block_qf = in_fwd ? flow_fwd.z * flow_fwd.w : 0.0;                \
-        float block_qb = in_bwd ? flow_bwd.z * flow_bwd.w : 0.0;                \
-        vec2 block = vec2(max(block_qf, block_qb), inside ? 1.0 : 0.0);         \
-        block.x *= smoothstep(scene_lo, scene_hi, global_conf);                 \
-        if (valid)                                                              \
-            imageStore($blocks_out, flow_pos, vec4(block, 0.0, 0.0));           \
-    @}
+        atomicAdd(global_sums[tid], s_sums[tid]);
     // clang-format on
 
     return pl_dispatch_compute(dispatch, pl_dispatch_compute_params(
@@ -2535,6 +2534,13 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
     const int fw = PL_DIV_UP(w, bs), fh = PL_DIV_UP(h, bs);
     pl_tex_pyramid raw[NUM_DIRS], smoothed[NUM_DIRS], coarse[NUM_DIRS];
 
+    if (obj->params.quality_radius < 1.0f) {
+        // At radius 1.0, we just use the global quality directly
+        obj->quality = field_create(gpu, obj, fw, fh, PL_FMT_FLOAT, 2, 16);
+        if (!obj->quality)
+            return false;
+    }
+
     for (enum dir d = 0; d < NUM_DIRS; d++) {
         raw[d]      = pyramid_create(gpu, obj, levels, fw, fh, PL_FMT_FLOAT, 2, 16);
         smoothed[d] = pyramid_create(gpu, obj, levels, fw, fh, PL_FMT_FLOAT, 2, 16);
@@ -2574,9 +2580,12 @@ static bool motion_setup_search(pl_gpu gpu, struct sh_motion_obj *obj,
                                    unfilled[!d], parent[d], coarse[d].elem[i]);
 
             // Content occluded in one direction is still seen by the other
-            if (d == NUM_DIRS - 1 && i == weights_level) {
-                fill->conf_out     = obj->confidence;
+            if (d == NUM_DIRS - 1) {
                 fill->other_filled = flow[!d];
+                if (i == weights_level)
+                    fill->conf_out = obj->confidence;
+                if (i == 0)
+                    fill->quality_out = obj->quality;
             }
 
             if (i == levels - 1)
@@ -2725,14 +2734,7 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
     const int flow_w = flow->params.w;
     const int flow_h = flow->params.h;
 
-    pl_tex quality = NULL;
-    if (params->quality_radius < 1.0f) {
-        /* At radius 1.0, we just use the global quality directly */
-        quality = field_create(gpu, obj, flow_w, flow_h, PL_FMT_FLOAT, 2, 16);
-        if (!quality)
-            goto error;
-        obj->quality = quality;
-    }
+    pl_tex quality = obj->quality;
 
     ADD_STAGE(obj, &flow, motion_global_sum_pass,
         .other      = coarse[BWD],
@@ -2744,7 +2746,6 @@ static bool motion_setup(pl_gpu gpu, struct sh_motion_obj *obj, int w, int h,
         .other      = coarse[BWD],
         .level      = weights_level,
         .weights    = { weights[FWD], weights[BWD] },
-        .blocks_out = quality,
         .is_refit   = true,
     );
     ADD_STAGE(obj, &flow, motion_global_solve_pass, .is_refit = true);
