@@ -36,6 +36,11 @@ enum button {
 
 enum key {
     KEY_ESC,
+    KEY_SPACE,
+    KEY_PERIOD,
+    KEY_F,
+    KEY_N,
+    KEY_V,
 };
 
 void window_get_cursor(const struct window *win, int *x, int *y);

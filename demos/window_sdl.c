@@ -310,7 +310,12 @@ static bool sdl_get_button(const struct window *window, enum button btn)
 static bool sdl_get_key(const struct window *window, enum key key)
 {
     static const size_t key_map[] = {
-        [KEY_ESC] = SDL_SCANCODE_ESCAPE,
+        [KEY_ESC]    = SDL_SCANCODE_ESCAPE,
+        [KEY_SPACE]  = SDL_SCANCODE_SPACE,
+        [KEY_PERIOD] = SDL_SCANCODE_PERIOD,
+        [KEY_F]      = SDL_SCANCODE_F,
+        [KEY_N]      = SDL_SCANCODE_N,
+        [KEY_V]      = SDL_SCANCODE_V,
     };
 
     return SDL_GetKeyboardState(NULL)[key_map[key]];

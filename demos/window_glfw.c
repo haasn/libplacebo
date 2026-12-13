@@ -438,7 +438,12 @@ static bool glfw_get_button(const struct window *window, enum button btn)
 static bool glfw_get_key(const struct window *window, enum key key)
 {
     static const int key_map[] = {
-        [KEY_ESC] = GLFW_KEY_ESCAPE,
+        [KEY_ESC]    = GLFW_KEY_ESCAPE,
+        [KEY_SPACE]  = GLFW_KEY_SPACE,
+        [KEY_PERIOD] = GLFW_KEY_PERIOD,
+        [KEY_F]      = GLFW_KEY_F,
+        [KEY_N]      = GLFW_KEY_N,
+        [KEY_V]      = GLFW_KEY_V,
     };
 
     struct priv *p = (struct priv *) window;
