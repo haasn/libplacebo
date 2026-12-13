@@ -591,7 +591,11 @@ retry:
         pl_clock_t ts_post_swap = pl_clock_now();
         log_time(&p->stats.swap, pl_clock_diff(ts_post_swap, ts_post_submit));
 
-        window_poll(p->win, false);
+        // While paused, only redraw in response to input events
+        bool idle = p->paused && !p->step;
+        window_poll(p->win, idle);
+        if (idle)
+            ts_prev = 0; // don't count the idle time as a vsync interval
 
         if (p->paused)
             continue;
