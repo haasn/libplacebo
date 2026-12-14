@@ -252,8 +252,11 @@ struct pl_frame_interp_params {
 #define pl_frame_interp_params(...)                                            \
     (&(struct pl_frame_interp_params) {PL_FRAME_INTERP_DEFAULTS __VA_ARGS__})
 
-PL_API extern const struct pl_frame_interp_params
-    pl_frame_interp_default_params;
+// Default parameters, tuned for the maximum visual quality.
+PL_API extern const struct pl_frame_interp_params pl_frame_interp_default_params;
+
+// Fast parameters. Use these if the default parameters are too slow.
+PL_API extern const struct pl_frame_interp_params pl_frame_interp_fast_params;
 
 // Per-call inputs.
 struct pl_frame_interp_input {

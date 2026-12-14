@@ -36,6 +36,16 @@ const struct pl_frame_interp_params pl_frame_interp_default_params = {
     PL_FRAME_INTERP_DEFAULTS
 };
 
+const struct pl_frame_interp_params pl_frame_interp_fast_params = {
+    PL_FRAME_INTERP_DEFAULTS
+    .trace_steps = 0,
+    .motion = {
+        PL_MOTION_ESTIMATE_DEFAULTS
+        .inpaint_threshold  = 0.0f,
+        .scale              = 0.5f,
+    },
+};
+
 enum dir {
     FWD      = 0,
     BWD      = 1,
