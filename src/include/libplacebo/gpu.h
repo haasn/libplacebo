@@ -876,16 +876,21 @@ struct pl_tex_transfer_params {
     // not guaranteed that all GPUs support this.
     pl_timer timer;
 
-    // An optional callback to fire after the operation completes. If this is
-    // specified, then the operation is performed asynchronously. Note that
-    // transfers to/from buffers are always asynchronous, even without, this
-    // field, so it's more useful for `ptr` transfers. (Though it can still be
-    // helpful to avoid having to manually poll buffers all the time)
+    // An optional callback to fire after the host-side data source/target
+    // (i.e. `buf` or `ptr`) is no longer in use. If this is specified, then
+    // the operation is also performed asynchronously.
     //
-    // When this is *not* specified, uploads from `ptr` are either synchronous,
-    // or internally asynchronous but with an extra host memcpy, while
-    // downloads from `ptr` are blocking. As such, it's recommended to always
-    // try using asynchronous texture transfers wherever possible.
+    // --- Transfers to/from buffers:
+    //   These are always asynchronous, even without a callback. If set, it
+    //   fires once the buf<->tex transfer has completed.
+    //
+    // --- Transfers to/from pointers with a callback:
+    //   These are asynchronous. The callback fires once the host pointer is
+    //   no longer active. On upload, the `tex` itself may still be in use.
+    //
+    // --- Transfers to/from pointers, without a callback:
+    //   These are synchronous (blocking). On upload, it will return as soon
+    //   as `ptr` is done being read from, but the `tex` may still be in use.
     //
     // Note: Requires `pl_gpu_limits.callbacks`
     //
