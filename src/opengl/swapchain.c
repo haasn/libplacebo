@@ -69,7 +69,7 @@ pl_swapchain pl_opengl_create_swapchain(pl_opengl pl_gl,
     pl_mutex_init(&p->lock);
     p->impl = opengl_swapchain;
     p->params = *params;
-    p->has_sync = pl_opengl_has_ext(pl_gl, "GL_ARB_sync");
+    p->has_sync = gl_test_ext(gpu, "GL_ARB_sync", 32, 30);
     p->gl = pl_gl;
     p->csp = pl_color_space_srgb;
     p->colorspace = EGL_NONE;
