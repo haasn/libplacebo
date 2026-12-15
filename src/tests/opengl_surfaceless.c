@@ -88,6 +88,7 @@ static void opengl_swapchain_tests(pl_opengl gl,
     }
 
     pl_swapchain_destroy(&sw);
+    REQUIRE(!pl_gpu_is_failed(gpu));
 }
 
 int main()
