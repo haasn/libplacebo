@@ -331,7 +331,7 @@ static bool gl_sw_submit_frame(pl_swapchain sw)
     }
 
     pl_assert(p->frame_started);
-    if (p->has_sync && p->params.max_swapchain_depth) {
+    if (p->has_sync && p->params.max_swapchain_depth && p->params.swap_buffers) {
         GLsync fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (fence)
             PL_ARRAY_APPEND(sw, p->vsync_fences, fence);
