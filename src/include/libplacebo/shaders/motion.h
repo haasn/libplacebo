@@ -237,6 +237,11 @@ struct pl_frame_interp_params {
     // A value of 0 disables this. Odd numbers are recommended.
     int trace_steps;
 
+    // If true, sample the frames along the main motion vector with a sharper
+    // bicubic filter instead of bilinear interpolation. Improves output
+    // shaprness and accuracy, at the cost of performance.
+    bool bicubic;
+
     // --- PL_FRAME_INTERP_VISUALIZE only
 
     // What to visualize.

@@ -39,6 +39,7 @@ const struct pl_frame_interp_params pl_frame_interp_default_params = {
 const struct pl_frame_interp_params pl_frame_interp_fast_params = {
     PL_FRAME_INTERP_DEFAULTS
     .trace_steps = 0,
+    .bicubic     = false,
     .motion = {
         PL_MOTION_ESTIMATE_DEFAULTS
         .inpaint_threshold  = 0.0f,
@@ -2598,11 +2599,11 @@ struct interp_frames {
     ident_t pt[2];   // size of a texel
     ident_t conv[2]; // convert from the texture to the output color space
     ident_t mix;     // vec4 mix(vec2 pa, vec2 pb, float t, float wa, float wb
-                     //          [, out float agree])
+                     //          [, bool sharp, out float agree])
 };
 
 static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
-                        const struct pl_color_space *out_color,
+                        const struct pl_color_space *out_color, bool bicubic,
                         struct interp_frames *out)
 {
     const struct pl_motion_estimate_frame *frames[2] = { &input->a, &input->b };
@@ -2629,6 +2630,8 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
         enum pl_tex_sample_mode sample_mode = PL_TEX_SAMPLE_NEAREST;
         if (tex->params.format->caps & PL_FMT_CAP_LINEAR)
             sample_mode = PL_TEX_SAMPLE_LINEAR; // offsets are fractional
+        else
+            bicubic = false; // needs linear sampling
 
         out->tex[i] = sh_bind(sh, tex, PL_TEX_ADDRESS_CLAMP, sample_mode,
                               "frame", NULL, &out->pos[i], &out->pt[i]);
@@ -2640,15 +2643,31 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     ident_t texa  = out->tex[0],  texb  = out->tex[1];
     ident_t mix   = out->mix = sh_fresh(sh, "interp_mix");
 
+    ident_t cubica = NULL_IDENT, cubicb = NULL_IDENT;
+    if (bicubic) {
+        // Catmull-Rom
+        cubica = sh_bicubic(sh, texa, out->pt[0], 0.0f, 0.5f);
+        cubicb = sh_bicubic(sh, texb, out->pt[1], 0.0f, 0.5f);
+        if (!cubica || !cubicb)
+            return false;
+    }
+
     // clang-format off
 #pragma GLSLH /* bind_frames */                                                 \
     /* The mix of the frames sampled at `pa` and `pb`, weighted by `wa` and     \
      * `wb`, leaving out the samples from outside the frame unless both are */  \
     /* `agree` is how well the two samples match, from 0 to 1 */                \
-    vec4 $mix(vec2 pa, vec2 pb, float t, float wa, float wb, out float agree)   \
+    /* `sharp` samples with a bicubic filter, where enabled */                  \
+    vec4 $mix(vec2 pa, vec2 pb, float t, float wa, float wb, bool sharp,        \
+              out float agree)                                                  \
     {                                                                           \
+        @if (bicubic) {                                                         \
+        vec4 ca = $conva(sharp ? $cubica(pa) : textureLod($texa, pa, 0.0));     \
+        vec4 cb = $convb(sharp ? $cubicb(pb) : textureLod($texb, pb, 0.0));     \
+        @} else {                                                               \
         vec4 ca = $conva(textureLod($texa, pa, 0.0));                           \
         vec4 cb = $convb(textureLod($texb, pb, 0.0));                           \
+        @}                                                                      \
         vec3 diff = sqrt(max(ca.rgb, 0.0)) - sqrt(max(cb.rgb, 0.0));            \
         float tol = ${const float: MOTION_GATHER_COLOR_TOLERANCE};              \
         agree = exp(-dot(diff, diff) / (tol * tol));                            \
@@ -2661,7 +2680,7 @@ static bool bind_frames(pl_shader sh, const struct pl_frame_interp_input *input,
     vec4 $mix(vec2 pa, vec2 pb, float t, float wa, float wb)                    \
     {                                                                           \
         float agree;                                                            \
-        return $mix(pa, pb, t, wa, wb, agree);                                  \
+        return $mix(pa, pb, t, wa, wb, false, agree);                           \
     }
     // clang-format on
 
@@ -2880,7 +2899,7 @@ static bool frame_interp_gather(pl_shader sh,
         return false;
 
     struct interp_frames fr;
-    if (!bind_frames(sh, input, out_color, &fr))
+    if (!bind_frames(sh, input, out_color, params->bicubic, &fr))
         return false;
 
     const pl_shader_obj state = *input->state;
@@ -2903,7 +2922,7 @@ static bool frame_interp_gather(pl_shader sh,
 
     // clang-format off
 #pragma GLSLH /* frame_interp_gather */                                         \
-    vec4 gather_sample(vec2 pos_a, vec2 pos_b, vec2 mv, float t,                \
+    vec4 gather_sample(vec2 pos_a, vec2 pos_b, vec2 mv, float t, bool sharp,    \
                        out float quality, out float consistency)                \
     {                                                                           \
         vec2 pa = pos_a - t * mv * ${fr.pt[0]};                                 \
@@ -2922,7 +2941,7 @@ static bool frame_interp_gather(pl_shader sh,
             quality = 0.0;                                                      \
                                                                                 \
         float agree;                                                            \
-        vec4 color = ${fr.mix}(pa, pb, t, sa + 1e-3, sb + 1e-3, agree);         \
+        vec4 color = ${fr.mix}(pa, pb, t, sa + 1e-3, sb + 1e-3, sharp, agree);  \
         consistency *= 1.0 - sa * sb * (1.0 - agree);                           \
         return color;                                                           \
     }                                                                           \
@@ -2987,7 +3006,8 @@ static bool frame_interp_gather(pl_shader sh,
             continue;                                                           \
         /* Weighted by quality, consistency, or both */                         \
         float qual, cons;                                                       \
-        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, qual, cons);          \
+        /* Only the main vector is worth sharpening */                          \
+        vec4 col  = gather_sample(pos_a, pos_b, mv[k], t, k == 0, qual, cons);  \
         float w   = mv_w[k];                                                    \
         float wq  = w  * (qual + 0.02);                                         \
         float wc  = w  * cons;                                                  \

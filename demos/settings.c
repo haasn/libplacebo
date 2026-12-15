@@ -505,6 +505,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             switch (ipar->algo) {
             case PL_FRAME_INTERP_GATHER:
                 nk_property_int(nk, "Trace steps", 0, &ipar->trace_steps, 16, 1, 1);
+                nk_checkbox_label(nk, "Bicubic sampling", &ipar->bicubic);
                 break;
             default:
                 break;
