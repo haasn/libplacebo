@@ -82,9 +82,16 @@ static void gl_sw_destroy(pl_swapchain sw)
 {
     pl_gpu gpu = sw->gpu;
     struct priv *p = PL_PRIV(sw);
+    struct gl_ctx *glctx = PL_PRIV(p->gl);
+    const gl_funcs *gl = &glctx->func;
 
     pl_gpu_flush(gpu);
     pl_tex_destroy(gpu, &p->fb);
+    if (p->vsync_fences.num && gl_make_current(p->gl)) {
+        for (int i = 0; i < p->vsync_fences.num; i++)
+            gl->DeleteSync(p->vsync_fences.elem[i]);
+        gl_release_current(p->gl);
+    }
     pl_mutex_destroy(&p->lock);
     pl_free((void *) sw);
 }
