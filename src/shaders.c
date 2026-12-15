@@ -1270,8 +1270,9 @@ ident_t sh_block_ssd(pl_shader sh, int bw, int bh, uint8_t comp, ident_t tex,
     return fn;
 }
 
-ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
+ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B, float C)
 {
+    pl_assert(B >= 0 && C >= 0);
     ident_t fn = sh_fresh(sh, "bicubic");
 
     // Explanation of how bicubic scaling with only 4 texel fetches is done:
@@ -1280,10 +1281,10 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
 #pragma GLSLH                                                       \
     vec4 $fn(vec2 pos)                                              \
     {                                                               \
-    const float k0 = ${const float: B / 6};                         \
+    const float k0 = ${const float: B / 6 + C};                     \
     const float k1 = ${const float: 1 - B / 3};                     \
-    const float k2 = ${const float: 2 * B - 3};                     \
-    const float k3 = ${const float: 2 - 1.5f * B};                  \
+    const float k2 = ${const float: 2 * B + C - 3};                 \
+    const float k3 = ${const float: 2 - 1.5f * B - C};              \
     vec2 size = vec2(${texSize: tex});                              \
     vec2 f  = fract(pos * size + vec2(0.5));                        \
     vec2 f2 = f * f;                                                \
@@ -1296,6 +1297,25 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
     vec2 w1 = k1 + k2 * f2 + k3 * f3;                               \
     vec2 w2 = k1 + k2 * g2 + k3 * g3;                               \
     vec2 w3 = k0 * f3;                                              \
+    @if (C > 0) {                                                   \
+        const float k4 = ${const float: C};                         \
+        w0 -= k4 * g2;                                              \
+        w3 -= k4 * f2;                                              \
+        /* The outer taps have negative weights, so the fast fetch  \
+         * trick doesn't work. The corner taps are also left out */ \
+        vec2 s = w1 + w2;                                           \
+        vec2 o = w2 / s - f;                                        \
+        vec4 p = pos.xyxy + $pt.xyxy * vec4(-1.0 - f, 1.0 + g);     \
+        vec2 pc = pos + $pt * o;                                    \
+        vec4 c  = textureLod($tex, pc, 0.0);                        \
+        vec4 c0 = textureLod($tex, vec2(p.x, pc.y), 0.0) * w0.x     \
+                + textureLod($tex, vec2(p.z, pc.y), 0.0) * w3.x;    \
+        vec4 c1 = textureLod($tex, vec2(pc.x, p.y), 0.0) * w0.y     \
+                + textureLod($tex, vec2(pc.x, p.w), 0.0) * w3.y;    \
+        vec4 sum = c * (s.x * s.y) + c0 * s.y + c1 * s.x;           \
+        /* total weight, using w0 + w3 = 1 - s */                   \
+        return sum / (s.x + s.y - s.x * s.y);                       \
+    @} else {                                                       \
     vec4 s = vec4(w0 + w1, w2 + w3);                                \
     vec4 o = vec4(w1, w3) / s + g.xyxy;                             \
     o.xy -= vec2(2.0);                                              \
@@ -1308,6 +1328,7 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B)
     vec4 c11 = textureLod($tex, p.zw, 0.0);                         \
     vec4 c1 = mix(c11, c10, s.y);                                   \
     return mix(c1, c0, s.x);                                        \
+    @}                                                              \
     }
 
     return fn;
