@@ -66,6 +66,7 @@ static void opengl_swapchain_tests(pl_opengl gl,
     pl_swapchain sw;
     sw = pl_opengl_create_swapchain(gl, pl_opengl_swapchain_params(
         .swap_buffers = swap_buffers,
+        .max_swapchain_depth = 2,
         .priv = &(struct swapchain_priv) { display, surface },
     ));
     REQUIRE(sw);
