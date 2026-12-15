@@ -3028,7 +3028,8 @@ static bool frame_interp_gather(pl_shader sh,
     confidence  /= confidence_num;  /* denom is > 0, see `q` bias */            \
                                                                                 \
     /* Fallback to a plain weighted sum, or a plain blend if all else fails */  \
-    vec4 blend = ${fr.mix}(pos_a, pos_b, t, 1.0, 1.0);                          \
+    float tw   = smoothstep(0.0, 1.0, t); /* hermite interpolation */           \
+    vec4 blend = ${fr.mix}(pos_a, pos_b, tw, 1.0, 1.0);                         \
     fallback   = $mix(blend, fallback, consistency);                            \
     color      = $mix(fallback, color, confidence);                             \
     color      = $mix(blend, color, $quality(pos_a));                           \
