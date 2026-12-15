@@ -1316,18 +1316,18 @@ ident_t sh_bicubic(pl_shader sh, ident_t tex, ident_t pt, float B, float C)
         /* total weight, using w0 + w3 = 1 - s */                   \
         return sum / (s.x + s.y - s.x * s.y);                       \
     @} else {                                                       \
-    vec4 s = vec4(w0 + w1, w2 + w3);                                \
-    vec4 o = vec4(w1, w3) / s + g.xyxy;                             \
-    o.xy -= vec2(2.0);                                              \
-    /* sample four corners, then interpolate */                     \
-    vec4 p = pos.xyxy + $pt.xyxy * o;                               \
-    vec4 c00 = textureLod($tex, p.xy, 0.0);                         \
-    vec4 c01 = textureLod($tex, p.xw, 0.0);                         \
-    vec4 c0 = mix(c01, c00, s.y);                                   \
-    vec4 c10 = textureLod($tex, p.zy, 0.0);                         \
-    vec4 c11 = textureLod($tex, p.zw, 0.0);                         \
-    vec4 c1 = mix(c11, c10, s.y);                                   \
-    return mix(c1, c0, s.x);                                        \
+        vec4 s = vec4(w0 + w1, w2 + w3);                            \
+        vec4 o = vec4(w1, w3) / s + g.xyxy;                         \
+        o.xy -= vec2(2.0);                                          \
+        /* sample four corners, then interpolate */                 \
+        vec4 p = pos.xyxy + $pt.xyxy * o;                           \
+        vec4 c00 = textureLod($tex, p.xy, 0.0);                     \
+        vec4 c01 = textureLod($tex, p.xw, 0.0);                     \
+        vec4 c0 = mix(c01, c00, s.y);                               \
+        vec4 c10 = textureLod($tex, p.zy, 0.0);                     \
+        vec4 c11 = textureLod($tex, p.zw, 0.0);                     \
+        vec4 c1 = mix(c11, c10, s.y);                               \
+        return mix(c1, c0, s.x);                                    \
     @}                                                              \
     }
 
