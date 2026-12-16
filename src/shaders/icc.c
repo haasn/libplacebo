@@ -463,6 +463,7 @@ static bool icc_init(struct pl_icc_object_t *icc)
     // Hash all parameters affecting the generated 3DLUT
     p->lut_sig = CACHE_KEY_ICC_3DLUT;
     pl_hash_merge(&p->lut_sig, icc->signature);
+    pl_hash_merge(&p->lut_sig, icc->containing_primaries);
     pl_hash_merge(&p->lut_sig, params->intent);
     pl_hash_merge(&p->lut_sig, params->size_r);
     pl_hash_merge(&p->lut_sig, params->size_g);
@@ -548,6 +549,27 @@ pl_icc_object pl_icc_open(pl_log log, const struct pl_icc_profile *profile,
     if (cmsGetColorSpace(p->profile) != cmsSigRgbData) {
         PL_ERR(p, "Invalid ICC profile: not RGB");
         goto error;
+    }
+
+    // ICC v4 display profiles use D50 for the media white point, the display
+    // white is given by the chromatic adaptation matrix. LittleCMS scales by
+    // any other value on top of the adaptation. Without the matrix the media
+    // white point is the only record of the display white, so keep it then.
+    // See ICC.1:2022, sections 9.2.36 and 7.2.16.
+    if (cmsGetDeviceClass(p->profile) == cmsSigDisplayClass &&
+        cmsGetEncodedICCversion(p->profile) >= 0x04000000 &&
+        cmsReadTag(p->profile, cmsSigChromaticAdaptationTag))
+    {
+        const cmsCIEXYZ *white = cmsReadTag(p->profile, cmsSigMediaWhitePointTag);
+        const cmsCIEXYZ *d50 = cmsD50_XYZ();
+        const double tol = 0.5e-4; // PCS illuminant rounded to four decimal places
+        if (white && (fabs(white->X - d50->X) >= tol ||
+                      fabs(white->Y - d50->Y) >= tol ||
+                      fabs(white->Z - d50->Z) >= tol))
+        {
+            if (!cmsWriteTag(p->profile, cmsSigMediaWhitePointTag, d50))
+                goto error;
+        }
     }
 
     if (!icc_init(icc))
