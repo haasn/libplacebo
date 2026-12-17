@@ -2807,9 +2807,7 @@ static bool frame_interp_visualize(pl_shader sh,
     color = vec4(col, 1.0);
     // clang-format on
 
-    struct pl_color_space csp = pl_color_space_srgb;
-    pl_color_space_infer(&csp);
-    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(csp, *out_color));
+    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(pl_color_space_srgb, *out_color));
 
     // clang-format off
 #pragma GLSL /* pl_shader_frame_interp (visualize motion) */                    \
@@ -2854,9 +2852,7 @@ static bool frame_interp_map(pl_shader sh,
     vec4 color = vec4(f * vec3(1.0, 0.0, 0.5) + b * vec3(0.0, 1.0, 0.5), 1.0);
     // clang-format on
 
-    struct pl_color_space csp = pl_color_space_srgb;
-    pl_color_space_infer(&csp);
-    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(csp, *out_color));
+    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(pl_color_space_srgb, *out_color));
     return true;
 }
 
@@ -2882,9 +2878,7 @@ static bool frame_interp_quality(pl_shader sh,
     vec4 color = vec4(vec3(q), 1.0);
     // clang-format on
 
-    struct pl_color_space csp = pl_color_space_srgb;
-    pl_color_space_infer(&csp);
-    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(csp, *out_color));
+    pl_shader_color_map_ex(sh, NULL, pl_color_map_args(pl_color_space_srgb, *out_color));
     return true;
 }
 
