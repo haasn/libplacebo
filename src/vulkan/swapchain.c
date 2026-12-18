@@ -209,11 +209,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
             int score = 0;
             switch (plfmt->component_depth[0]) {
                 case 8:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 10;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 8-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 10;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 10;
                     else if (disable10)
@@ -222,11 +222,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 20;
                     break;
                 case 10:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 30;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 10-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 30;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 20;
                     else if (disable10)
@@ -235,11 +235,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 30;
                     break;
                 case 16:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 20;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         score += 30;
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 20;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 30;
                     else if (disable10)
