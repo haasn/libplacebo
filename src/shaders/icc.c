@@ -211,7 +211,7 @@ static bool detect_csp(struct pl_icc_object_t *icc)
             .primaries = icc->csp.primaries,
             .transfer = trc,
             .hdr.max_luma = PL_COLOR_SDR_WHITE,
-            .hdr.min_luma = PL_COLOR_SDR_WHITE * contrast,
+            .hdr.min_luma = PL_COLOR_SDR_WHITE / contrast,
         };
 
         float errsum = 0.0f;
