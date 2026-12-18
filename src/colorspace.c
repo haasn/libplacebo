@@ -2012,8 +2012,10 @@ bool pl_icc_profile_equal(const struct pl_icc_profile *p1,
 
 void pl_icc_profile_compute_signature(struct pl_icc_profile *profile)
 {
-    if (!profile->len)
+    if (!profile->len) {
         profile->signature = 0;
+        return;
+    }
 
     // In theory, we could get this value from the profile header itself if
     // lcms is available, but I'm not sure if it's even worth the trouble. Just
