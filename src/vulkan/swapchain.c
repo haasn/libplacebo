@@ -282,8 +282,10 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                 score += 2000;
             if (pl_color_transfer_is_hdr(space.transfer) == prefer_hdr)
                 score += 10000;
+            // For HDR hint prefer matching transfer functions, for SDR hint
+            // prioritize primaries.
             if (space.transfer == hint->transfer)
-                score += 20000;
+                score += prefer_hdr ? 20000 : 500;
             else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                 continue; // allow unknown (PASS_THROUGH_EXT) only if requested
 
