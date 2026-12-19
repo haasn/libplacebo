@@ -201,6 +201,12 @@ static bool detect_csp(struct pl_icc_object_t *icc)
     const float contrast = icc->csp.hdr.max_luma / icc->csp.hdr.min_luma;
     float best_errsum = 0.0f;
     for (enum pl_color_transfer trc = 1; trc < PL_COLOR_TRC_COUNT; trc++) {
+        // BT.1886 without a black level is a pure power of 2.4. Skip it, so
+        // we select PL_COLOR_TRC_GAMMA24 directly, instead of matching bt.1886
+        // first.
+        if (trc == PL_COLOR_TRC_BT_1886 && icc->csp.hdr.min_luma <= PL_COLOR_HDR_BLACK)
+            continue;
+
         struct pl_color_space ref = {
             .primaries = icc->csp.primaries,
             .transfer = trc,
