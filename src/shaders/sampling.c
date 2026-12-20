@@ -352,8 +352,8 @@ bool pl_shader_sample_hermite(pl_shader sh, const struct pl_sample_src *src)
     {                                                    \
     vec2 pos  = $pos;                                    \
     vec2 size = vec2(${texSize: tex});                   \
-    vec2 frac = fract(pos * size + vec2(0.5));           \
-    pos += $pt * (smoothstep(0.0, 1.0, frac) - frac);    \
+    vec2 fpos = fract(pos * size + vec2(0.5));           \
+    pos += $pt * (smoothstep(0.0, 1.0, fpos) - fpos);    \
     color = ${float:scale} * textureLod($tex, pos, 0.0); \
     }
 
