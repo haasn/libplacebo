@@ -1009,16 +1009,16 @@ static void pass_run_compute(pl_gpu gpu, const struct pl_pass_run_params *params
     // Update gl_NumWorkGroups emulation buffer if necessary
     if (pass_p->num_workgroups_used) {
         bool needs_update = false;
-        for (int i = 0; i < 3; i++) {
-            if (pass_p->last_num_wgs.num_wgs[i] != params->compute_groups[i])
+        for (int i = 0; i < PL_ARRAY_SIZE(params->compute_groups); i++) {
+            if (pass_p->last_num_wgs[i] != params->compute_groups[i])
                 needs_update = true;
-            pass_p->last_num_wgs.num_wgs[i] = params->compute_groups[i];
+            pass_p->last_num_wgs[i] = params->compute_groups[i];
         }
 
         if (needs_update) {
             ID3D11DeviceContext_UpdateSubresource(p->imm,
                 (ID3D11Resource *) pass_p->num_workgroups_buf, 0, NULL,
-                &pass_p->last_num_wgs, 0, 0);
+                pass_p->last_num_wgs, 0, 0);
         }
     }
 

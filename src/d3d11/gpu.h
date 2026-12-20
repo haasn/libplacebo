@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <stdalign.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
@@ -157,11 +156,6 @@ void pl_d3d11_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params);
 bool pl_d3d11_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params);
 bool pl_d3d11_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params);
 
-// Constant buffer layout used for gl_NumWorkGroups emulation
-struct d3d_num_workgroups_buf {
-    alignas(CBUF_ELEM) uint32_t num_wgs[3];
-};
-
 enum {
     HLSL_BINDING_NOT_USED = -1, // Slot should always be bound as NULL
     HLSL_BINDING_NUM_WORKGROUPS = -2, // Slot used for gl_NumWorkGroups emulation
@@ -186,7 +180,7 @@ struct pl_pass_d3d11 {
     ID3D11BlendState *bstate;
 
     // gl_NumWorkGroups emulation
-    struct d3d_num_workgroups_buf last_num_wgs;
+    uint32_t last_num_wgs[4]; // padded to a full constant buffer element
     ID3D11Buffer *num_workgroups_buf;
     bool num_workgroups_used;
 
