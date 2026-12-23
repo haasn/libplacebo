@@ -42,6 +42,14 @@ int main()
         REQUIRE_CMP(flt->radius_zero, >, 0.0, "f");
         REQUIRE_CMP(flt->radius_zero, <=, flt->radius, "f");
 
+        // Ensure that blurring only stretches the filter
+        struct pl_filter_config blurred = *conf;
+        blurred.blur = 2.0f * PL_DEF(conf->blur, 1.0f);
+        for (float x = 0.0; x <= radius; x += 1e-2f) {
+            REQUIRE_FEQ(pl_filter_sample(&blurred, 2.0 * x),
+                        pl_filter_sample(conf, x), 1e-6);
+        }
+
         if (conf->polar) {
 
             // Test LUT accuracy

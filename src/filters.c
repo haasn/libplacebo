@@ -95,12 +95,15 @@ double pl_filter_sample(const struct pl_filter_config *c, double x)
 
     // Apply the blur and taper coefficients as needed
     double kx = x <= c->taper ? 0.0 : (x - c->taper) / (1.0 - c->taper / radius);
-    if (c->blur > 0.0)
+    float kradius = radius;
+    if (c->blur > 0.0) {
         kx /= c->blur;
+        kradius /= c->blur;
+    }
 
     pl_assert(!c->kernel->opaque);
     double k = c->kernel->weight(&(const struct pl_filter_ctx) {
-        .radius = radius,
+        .radius = kradius,
         .params = {
             c->kernel->tunable[0] ? c->params[0] : c->kernel->params[0],
             c->kernel->tunable[1] ? c->params[1] : c->kernel->params[1],
@@ -272,7 +275,7 @@ static const struct pl_filter_function filter_function_dirichlet = {
 
 static double triangle(const struct pl_filter_ctx *f, double x)
 {
-    return 1.0 - x / f->radius;
+    return fmax(1.0 - x / f->radius, 0.0);
 }
 
 const struct pl_filter_function pl_filter_function_triangle = {
