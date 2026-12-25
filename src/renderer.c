@@ -4493,6 +4493,7 @@ inter_pass_error:
     if (mixing)
         GLSL("vec4 mix_color = vec4(0.0); \n");
 
+    ident_t pos = NULL_IDENT;
     for (int i = 0; i < fidx; i++) {
         const struct pl_tex_params *tpars = &frames[i].tex->params;
 
@@ -4504,8 +4505,8 @@ inter_pass_error:
             sample_mode = PL_TEX_SAMPLE_LINEAR;
         }
 
-        ident_t pos, tex = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP,
-                                   sample_mode, "frame", NULL, &pos, NULL);
+        ident_t tex = sh_bind(sh, frames[i].tex, PL_TEX_ADDRESS_CLAMP, sample_mode,
+                              "frame", NULL, i ? NULL : &pos, NULL);
 
         GLSL("color = textureLod("$", "$", 0.0); \n", tex, pos);
 
