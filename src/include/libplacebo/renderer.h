@@ -866,12 +866,11 @@ struct pl_frame_mix {
     double vsync_duration;
 
     // Explanation of the frame mixing radius: The algorithm chosen in
-    // `pl_render_params.frame_mixer` has a canonical radius equal to
-    // `pl_filter_config.kernel->radius`. This means that the frame mixing
-    // algorithm will (only) need to consult all of the frames that have a
-    // distance within the interval [-radius, radius]. As such, the user should
-    // include all such frames in `frames`, but may prune or omit frames that
-    // lie outside it.
+    // `pl_render_params.frame_mixer` has a canonical radius, as returned by
+    // `pl_frame_mix_radius`. This means that the frame mixing algorithm will
+    // (only) need to consult all of the frames that have a distance within the
+    // interval [-radius, radius]. As such, the user should include all such
+    // frames in `frames`, but may prune or omit frames that lie outside it.
     //
     // The built-in frame mixing (`pl_render_params.frame_mixer == NULL`) has
     // no concept of radius, it just always needs access to the "current" and
@@ -885,10 +884,14 @@ struct pl_frame_mix {
 static inline float pl_frame_mix_radius(const struct pl_render_params *params)
 {
     // For backwards compatibility, allow !frame_mixer->kernel
-    if (!params->frame_mixer || !params->frame_mixer->kernel)
+    const struct pl_filter_config *mixer = params->frame_mixer;
+    if (!mixer || !mixer->kernel)
         return 0.0;
 
-    return params->frame_mixer->kernel->radius;
+    float radius = mixer->kernel->radius;
+    if (mixer->radius && mixer->kernel->resizable)
+        radius = mixer->radius;
+    return mixer->blur > 0.0 ? radius * mixer->blur : radius;
 }
 
 // Find closest frame to current PTS by zero-order hold semantics, or NULL.
