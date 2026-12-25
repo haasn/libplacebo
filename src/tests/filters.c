@@ -43,11 +43,15 @@ int main()
         REQUIRE_CMP(flt->radius_zero, <=, flt->radius, "f");
 
         // Ensure that blurring only stretches the filter
-        struct pl_filter_config blurred = *conf;
-        blurred.blur = 2.0f * PL_DEF(conf->blur, 1.0f);
-        for (float x = 0.0; x <= radius; x += 1e-2f) {
-            REQUIRE_FEQ(pl_filter_sample(&blurred, 2.0 * x),
-                        pl_filter_sample(conf, x), 1e-6);
+        for (int t = 0; t < 2; t++) {
+            struct pl_filter_config orig = *conf, blurred;
+            orig.taper = t * 0.2f;
+            blurred = orig;
+            blurred.blur = 2.0f * PL_DEF(orig.blur, 1.0f);
+            for (float x = 0.0; x <= radius; x += 1e-2f) {
+                REQUIRE_FEQ(pl_filter_sample(&blurred, 2.0 * x),
+                            pl_filter_sample(&orig, x), 1e-6);
+            }
         }
 
         if (conf->polar) {

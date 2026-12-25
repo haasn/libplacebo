@@ -230,11 +230,10 @@ struct pl_filter_config {
     // between will be linearly scaled.
     float clamp;
 
-    // Additional blur coefficient. This effectively stretches the kernel,
-    // without changing the effective radius of the filter radius. Setting this
-    // to a value of 0.0 is equivalent to disabling it. Values significantly
-    // below 1.0 may seriously degrade the visual output, and should be used
-    // with care.
+    // Additional blur coefficient. This stretches the entire filter, including
+    // its radius and `taper`. Setting this to a value of 0.0 is equivalent to
+    // disabling it. Values significantly below 1.0 may seriously degrade the
+    // visual output, and should be used with care.
     float blur;
 
     // Additional taper coefficient. This essentially flattens the function's

@@ -93,13 +93,15 @@ double pl_filter_sample(const struct pl_filter_config *c, double x)
     if (x > radius)
         return 0.0;
 
-    // Apply the blur and taper coefficients as needed
-    double kx = x <= c->taper ? 0.0 : (x - c->taper) / (1.0 - c->taper / radius);
+    // Apply the blur and taper coefficients as needed. The blur goes first,
+    // since it stretches the entire filter, including the taper
+    double kx = x;
     float kradius = radius;
     if (c->blur > 0.0) {
         kx /= c->blur;
         kradius /= c->blur;
     }
+    kx = kx <= c->taper ? 0.0 : (kx - c->taper) / (1.0 - c->taper / kradius);
 
     pl_assert(!c->kernel->opaque);
     double k = c->kernel->weight(&(const struct pl_filter_ctx) {
